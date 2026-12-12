@@ -7,7 +7,7 @@ use crate::path_mapper::{history_only_path, map_explicit, normalize};
 use crate::rollout;
 use crate::scanner;
 use anyhow::{anyhow, Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub fn build_plan(
@@ -74,7 +74,9 @@ pub fn build_plan(
                 MergeAction::SkipIdentical,
                 "source and target hashes match".to_owned(),
             ),
-            Some(target) => compare_contents(&source_thread.content, &target.content),
+            Some(target) => {
+                compare_contents(&source_thread.content, &target.content, &options.mappings)
+            }
         };
         if implicit {
             reason = format!("required history_base ancestor; {reason}");
@@ -236,10 +238,14 @@ pub(crate) fn history_dependency_order(
     Ok(order)
 }
 
-fn compare_contents(source: &[u8], target: &[u8]) -> (MergeAction, String) {
+fn compare_contents(
+    source: &[u8],
+    target: &[u8],
+    mappings: &BTreeMap<String, String>,
+) -> (MergeAction, String) {
     if let (Some(source), Some(target)) = (
-        rollout::canonicalize_cwd(source),
-        rollout::canonicalize_cwd(target),
+        rollout::canonicalize_with_mappings(source, mappings),
+        rollout::canonicalize_with_mappings(target, mappings),
     ) {
         if source == target {
             return (
@@ -294,19 +300,24 @@ mod tests {
 
     #[test]
     fn detects_prefix_and_conflict() {
+        let mappings = BTreeMap::new();
         assert_eq!(
-            compare_contents(b"abc", b"ab").0,
+            compare_contents(b"abc", b"ab", &mappings).0,
             MergeAction::ReplaceWithLonger
         );
         assert_eq!(
-            compare_contents(b"ab", b"abc").0,
+            compare_contents(b"ab", b"abc", &mappings).0,
             MergeAction::KeepTargetLonger
         );
-        assert_eq!(compare_contents(b"abc", b"abd").0, MergeAction::Conflict);
+        assert_eq!(
+            compare_contents(b"abc", b"abd", &mappings).0,
+            MergeAction::Conflict
+        );
         assert_eq!(
             compare_contents(
                 br#"{"type":"session_meta","payload":{"cwd":"/old"}}"#,
-                br#"{"type":"session_meta","payload":{"cwd":"/new"}}"#
+                br#"{"type":"session_meta","payload":{"cwd":"/new"}}"#,
+                &mappings
             )
             .0,
             MergeAction::SkipIdentical

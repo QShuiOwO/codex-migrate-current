@@ -1,223 +1,18 @@
+mod paths;
+
+use crate::path_mapper::normalize;
 use anyhow::{Context, Result};
+use paths::{visit_policy_paths, PathKind, WorkspaceScopes, WORKSPACE_KEYS};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-/// Only structured metadata paths; conversation text is never inspected for mappings.
-pub fn workspace_paths(content: &[u8]) -> Result<std::collections::BTreeSet<String>> {
-    collect_workspace_paths(content, true)
-}
-
-/// Actual workspace folders, excluding permission entries for files and globs.
-pub fn runtime_workspace_paths(content: &[u8]) -> Result<std::collections::BTreeSet<String>> {
-    collect_workspace_paths(content, false)
-}
-
-fn collect_workspace_paths(
-    content: &[u8],
-    include_policy: bool,
-) -> Result<std::collections::BTreeSet<String>> {
-    let mut paths = std::collections::BTreeSet::new();
-    for line in content.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-        let value: Value = serde_json::from_slice(line)?;
-        if !matches!(
-            value["type"].as_str(),
-            Some("session_meta" | "turn_context")
-        ) {
-            continue;
-        }
-        let payload = &value["payload"];
-        for key in ["runtime_workspace_roots", "workspace_roots"] {
-            if let Some(roots) = payload[key].as_array() {
-                paths.extend(
-                    roots
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(crate::path_mapper::normalize),
-                );
-            }
-        }
-        if !include_policy {
-            continue;
-        }
-        let policy = &payload["sandbox_policy"];
-        if let Some(roots) = policy["writable_roots"].as_array() {
-            paths.extend(
-                roots
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(crate::path_mapper::normalize),
-            );
-        }
-        if let Some(entries) = policy["file_system"]["entries"].as_array() {
-            for entry in entries {
-                if entry["path"]["type"] == "path" {
-                    for key in ["path", "value"] {
-                        if let Some(path) = entry["path"][key].as_str() {
-                            paths.insert(crate::path_mapper::normalize(path));
-                        }
-                    }
-                } else if entry["path"]["type"] == "glob_pattern" {
-                    if let Some(pattern) = entry["path"]["pattern"]
-                        .as_str()
-                        .filter(|p| crate::path_mapper::is_absolute_source_path(p))
-                    {
-                        // Map the directory prefix while preserving the glob suffix.
-                        let pattern = crate::path_mapper::normalize(pattern);
-                        let prefix = pattern.split(['*', '?', '[']).next().unwrap_or(&pattern);
-                        let directory = prefix
-                            .rsplit_once('/')
-                            .map(|(p, _)| p)
-                            .or_else(|| prefix.rsplit_once('\\').map(|(p, _)| p))
-                            .unwrap_or(prefix);
-                        paths.insert(crate::path_mapper::normalize(directory));
-                    }
-                }
-            }
-        }
-    }
-    Ok(paths)
-}
-
-pub fn rewrite_cwd_bytes(content: &[u8], cwd: &Path) -> Result<(Vec<u8>, usize)> {
-    rewrite_workspace_bytes(content, cwd, &BTreeMap::new(), false)
-}
-
-pub fn rewrite_workspace_bytes(
-    content: &[u8],
-    cwd: &Path,
-    mappings: &BTreeMap<String, String>,
-    history_only: bool,
-) -> Result<(Vec<u8>, usize)> {
-    let cwd = cwd.to_string_lossy();
-    let mut output = Vec::with_capacity(content.len());
-    let mut changed = 0;
-    for (line_number, line) in content.split(|byte| *byte == b'\n').enumerate() {
-        if line.is_empty() {
-            continue;
-        }
-        let mut value: Value = serde_json::from_slice(line)
-            .with_context(|| format!("parse rollout line {}", line_number + 1))?;
-        let original = value.clone();
-        if matches!(
-            value.get("type").and_then(Value::as_str),
-            Some("session_meta" | "turn_context")
-        ) {
-            if let Some(payload) = value.get_mut("payload").and_then(Value::as_object_mut) {
-                let old_cwd = payload
-                    .get("cwd")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let mut effective = mappings.clone();
-                if !old_cwd.is_empty() {
-                    effective
-                        .entry(crate::path_mapper::normalize(&old_cwd))
-                        .or_insert(cwd.to_string());
-                }
-                for key in ["runtime_workspace_roots", "workspace_roots"] {
-                    if let Some(roots) = payload.get_mut(key).and_then(Value::as_array_mut) {
-                        for root in roots {
-                            if let Some(path) = root.as_str() {
-                                *root = Value::String(map_root(
-                                    path,
-                                    &effective,
-                                    cwd.as_ref(),
-                                    history_only,
-                                )?);
-                            }
-                        }
-                    }
-                }
-                if let Some(policy) = payload.get_mut("sandbox_policy") {
-                    rewrite_policy_roots(policy, &effective, cwd.as_ref(), history_only)?;
-                }
-                if payload.get("cwd").and_then(Value::as_str) != Some(cwd.as_ref()) {
-                    payload.insert("cwd".to_owned(), Value::String(cwd.to_string()));
-                }
-            }
-        }
-        if value != original {
-            changed += 1;
-            output.extend_from_slice(&serde_json::to_vec(&value)?);
-        } else {
-            output.extend_from_slice(line);
-        }
-        output.push(b'\n');
-    }
-    Ok((output, changed))
-}
-
-fn map_root(
-    path: &str,
-    mappings: &BTreeMap<String, String>,
-    cwd: &str,
-    history_only: bool,
-) -> Result<String> {
-    if history_only {
-        return Ok(cwd.to_owned());
-    }
-    let mapped =
-        crate::path_mapper::map_explicit(path, mappings, &crate::discovery::current_platform())
-            .or_else(|| Path::new(path).is_dir().then(|| path.into()))
-            .ok_or_else(|| {
-                anyhow::anyhow!("workspace root requires an explicit mapping: {path}")
-            })?;
-    if !mapped.is_absolute() {
-        anyhow::bail!("mapped root must be absolute: {}", mapped.display());
-    }
-    // Permission entries may name files/globs, so canonicalize the workspace
-    // directory in the plan, not every policy entry here.
-    Ok(mapped.to_string_lossy().into_owned())
-}
-
-pub fn rewrite_policy_roots(
-    policy: &mut Value,
-    mappings: &BTreeMap<String, String>,
-    cwd: &str,
-    history_only: bool,
-) -> Result<()> {
-    if let Some(roots) = policy
-        .get_mut("writable_roots")
-        .and_then(Value::as_array_mut)
-    {
-        for root in roots {
-            if let Some(path) = root.as_str() {
-                *root = Value::String(map_root(path, mappings, cwd, history_only)?);
-            }
-        }
-    }
-    // Current managed permission profiles encode literal paths separately from
-    // special roots such as `root`, `tmpdir`, and `workspace_roots`.
-    if let Some(entries) = policy
-        .get_mut("file_system")
-        .and_then(|v| v.get_mut("entries"))
-        .and_then(Value::as_array_mut)
-    {
-        for entry in entries {
-            if let Some(path) = entry.get_mut("path").filter(|p| p["type"] == "path") {
-                for key in ["path", "value"] {
-                    if let Some(original) = path[key].as_str() {
-                        path[key] = Value::String(map_root(original, mappings, cwd, history_only)?);
-                    }
-                }
-            } else if let Some(path) = entry
-                .get_mut("path")
-                .filter(|p| p["type"] == "glob_pattern")
-            {
-                if let Some(pattern) = path["pattern"]
-                    .as_str()
-                    .filter(|p| crate::path_mapper::is_absolute_source_path(p))
-                {
-                    path["pattern"] =
-                        Value::String(map_root(pattern, mappings, cwd, history_only)?);
-                }
-            }
-        }
-    }
-    Ok(())
-}
+pub(crate) use paths::collect_record_paths;
+pub use paths::{
+    rewrite_cwd_bytes, rewrite_policy_roots, rewrite_workspace_bytes, runtime_workspace_paths,
+    workspace_paths,
+};
 
 /// Recompute the byte hint after mapped metadata changes the parent's length.
 /// Ordinals and the exclusive fork boundary are preserved.
@@ -374,12 +169,21 @@ pub fn prepare_runtime_history(
 }
 
 pub fn canonicalize_cwd(content: &[u8]) -> Option<Vec<u8>> {
+    canonicalize_with_mappings(content, &BTreeMap::new())
+}
+
+pub(crate) fn canonicalize_with_mappings(
+    content: &[u8],
+    mappings: &BTreeMap<String, String>,
+) -> Option<Vec<u8>> {
     let mut output = Vec::with_capacity(content.len());
+    let mut scopes = WorkspaceScopes::default();
     for line in content.split(|byte| *byte == b'\n') {
         if line.is_empty() {
             continue;
         }
         let mut value: Value = serde_json::from_slice(line).ok()?;
+        let is_header = value["type"] == "session_meta";
         if matches!(
             value.get("type").and_then(Value::as_str),
             Some("session_meta" | "turn_context")
@@ -395,10 +199,13 @@ pub fn canonicalize_cwd(content: &[u8]) -> Option<Vec<u8>> {
                         }
                     }
                 }
+                scopes
+                    .rebase_profiles(payload, is_header, mappings, |_| "<mapped-root>".into())
+                    .ok()?;
                 if payload.contains_key("cwd") {
                     payload.insert("cwd".to_owned(), Value::String("<mapped-cwd>".to_owned()));
                 }
-                for key in ["runtime_workspace_roots", "workspace_roots"] {
+                for key in WORKSPACE_KEYS {
                     if let Some(roots) = payload.get_mut(key).and_then(Value::as_array_mut) {
                         for root in roots {
                             if root.is_string() {
@@ -407,47 +214,21 @@ pub fn canonicalize_cwd(content: &[u8]) -> Option<Vec<u8>> {
                         }
                     }
                 }
-                if let Some(roots) = payload
-                    .get_mut("sandbox_policy")
-                    .and_then(|p| p.get_mut("writable_roots"))
-                    .and_then(Value::as_array_mut)
-                {
-                    for root in roots {
-                        if root.is_string() {
-                            *root = Value::String("<mapped-root>".to_owned());
+                if let Some(policy) = payload.get_mut("sandbox_policy") {
+                    visit_policy_paths(policy, |path, kind| {
+                        if kind == PathKind::Glob {
+                            let pattern = normalize(path);
+                            let suffix = pattern
+                                .find(['*', '?', '['])
+                                .map(|i| &pattern[i..])
+                                .unwrap_or("");
+                            *path = format!("<mapped-root>/{suffix}");
+                        } else {
+                            *path = "<mapped-root>".to_owned();
                         }
-                    }
-                }
-                if let Some(entries) = payload
-                    .get_mut("sandbox_policy")
-                    .and_then(|p| p.get_mut("file_system"))
-                    .and_then(|p| p.get_mut("entries"))
-                    .and_then(Value::as_array_mut)
-                {
-                    for entry in entries {
-                        if let Some(path) = entry.get_mut("path").filter(|p| p["type"] == "path") {
-                            for key in ["path", "value"] {
-                                if path.get(key).is_some_and(Value::is_string) {
-                                    path[key] = Value::String("<mapped-root>".to_owned());
-                                }
-                            }
-                        } else if let Some(path) = entry
-                            .get_mut("path")
-                            .filter(|p| p["type"] == "glob_pattern")
-                        {
-                            if let Some(pattern) = path["pattern"]
-                                .as_str()
-                                .filter(|p| crate::path_mapper::is_absolute_source_path(p))
-                            {
-                                let pattern = crate::path_mapper::normalize(pattern);
-                                let suffix = pattern
-                                    .find(['*', '?', '['])
-                                    .map(|i| &pattern[i..])
-                                    .unwrap_or("");
-                                path["pattern"] = Value::String(format!("<mapped-root>/{suffix}"));
-                            }
-                        }
-                    }
+                        Ok(())
+                    })
+                    .ok()?;
                 }
                 if let Some(base) = payload
                     .get_mut("history_base")
@@ -466,33 +247,6 @@ pub fn canonicalize_cwd(content: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn extra_glob_mapping_preserves_file_and_wildcard_restrictions() {
-        let root = tempfile::tempdir().unwrap();
-        let old = crate::path_mapper::normalize(&root.path().join("old").to_string_lossy());
-        let new = crate::path_mapper::normalize(&root.path().join("new").to_string_lossy());
-        for suffix in ["readme.txt", "*.png"] {
-            let pattern = format!("{old}/{suffix}");
-            let content = serde_json::json!({"type":"turn_context","payload":{"cwd":new,"sandbox_policy":{"file_system":{"entries":[{"path":{"type":"glob_pattern","pattern":pattern}}]}}}}).to_string();
-            assert_eq!(
-                workspace_paths(content.as_bytes()).unwrap(),
-                std::collections::BTreeSet::from([old.clone()])
-            );
-            let (mapped, _) = rewrite_workspace_bytes(
-                content.as_bytes(),
-                Path::new(&new),
-                &BTreeMap::from([(old.clone(), new.clone())]),
-                false,
-            )
-            .unwrap();
-            let value: Value = serde_json::from_slice(&mapped).unwrap();
-            assert_eq!(
-                value["payload"]["sandbox_policy"]["file_system"]["entries"][0]["path"]["pattern"],
-                format!("{new}/{suffix}")
-            );
-        }
-    }
 
     #[test]
     fn rewrites_only_structured_cwd_fields() {

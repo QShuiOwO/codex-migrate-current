@@ -4,6 +4,14 @@ All notable changes to this project will be documented here.
 
 The project uses semantic versioning where practical.
 
+## [1.1.0-current.9] - 2026-12-12
+
+**GPT 6.3 Astra Max** assisted with compatibility analysis, the fix, code cleanup and regression tests.
+
+- Rebase workspace paths in Desktop turn contexts for both `permission_profile.file_system` and `file_system_sandbox_policy`. Preserve file restrictions, globs, special roots and message text. Reimporting the same backup with matching root mappings can refresh stale profile paths left by current.8.
+- Share the transformation pipeline between fresh and repeated imports. Scan path metadata in the same pass as the messages, batch project lookups and avoid loading an entire rollout to read its header.
+- Compare CLI workspace directories by filesystem identity in native tests. Add an opt-in native regression for selected backups, repeat imports, older targets and the projected client turn ID.
+
 ## [1.1.0-current.8] - 2026-10-31
 
 - Fix false duplicate thread IDs when fork rollouts contain copied ancestor `session_meta` records. Use the first header for the rollout's identity and lineage, preserving inline history bytes and rejecting genuine duplicate rollouts as before.

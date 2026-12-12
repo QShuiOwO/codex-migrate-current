@@ -1,5 +1,5 @@
 {
-  "runtime": "codex-cli 0.165.0-alpha.1.2",
+  "runtime": "codex-cli 0.177.1",
   "cases": [
     {
       "name": "dry-run and ancestor closure",
@@ -95,8 +95,33 @@
       "passed": true
     }
   ],
-  "version": "1.1.0-current.6",
-  "checked_on": "2026-10-29",
+  "version": "1.1.0-current.9",
+  "checked_on": "2026-12-12",
+  "desktop_version": "26.1209.2770.0",
   "build_target": "x86_64-pc-windows-gnu",
-  "test_data": "synthetic"
+  "test_data": "synthetic",
+  "state_schema": 64,
+  "history_schema": 10,
+  "additional_checks": {
+    "desktop_passed": 23,
+    "cli_target_windows_passed": 9,
+    "auto_discovery": "codex-cli 0.177.1",
+    "target_integrity": "ok",
+    "inline_fork_passed": true,
+    "attached_thread": {
+      "source_items": 2,
+      "source_turns": 1,
+      "same_item_ids": true,
+      "attached_parent_match": true,
+      "native_items": 2,
+      "native_turns": 1
+    },
+    "historical_permission_paths": "mapped on fresh import, retry and current.8 upgrade",
+    "client_turn_projection_verified": true,
+    "gui_native_flow": true,
+    "regular_rust_tests_passed": 61,
+    "format_and_clippy_passed": true
+  },
+  "scope": "Windows, synthetic data. Local stores inspected read-only for schema and metadata shapes. No real-account import or model calls. Ubuntu host, nonempty session_model_ids, cloud history and attachment files were not tested.",
+  "standalone_window_startup": "not verified; blocked by execution policy"
 }

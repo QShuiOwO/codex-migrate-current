@@ -1,5 +1,34 @@
 # 当前版本验证记录
 
+## 2026-12-12 Windows Desktop 兼容性复核
+
+本机 Desktop 为 `26.1209.2770.0`，正在运行的原生程序为 `codex-cli 0.177.1`。Windows 另有 `OpenAI.CodexPrimaryRuntime 26.1210.742.0` 软件包。本次以正在运行的 codex.exe 及实际自动发现结果为准。
+
+| 检查项 | GitHub current.8 | current.9 Windows 本地构建 |
+| --- | --- | --- |
+| 程序来源 | 校验通过的 Windows x64 MSVC ZIP，提交 `a570ce7` | 基于同一提交修改，Rust 1.99.0 GNU 独立构建 |
+| Desktop 原生迁移 | 23/23 | 23/23 |
+| Windows 上的 CLI 模式与往返导入 | 9/9 | 9/9 |
+| 内联分叉、附属对话 | 父子关系和原生消息读回通过 | 同样通过 |
+| 工作区权限路径 | 迁移成功后两处历史路径仍指向旧目录 | 新导入和旧版目标重试均通过 |
+| 自动发现与合成目标诊断 | 0.177.1，完整性正常 | 0.177.1，完整性正常 |
+
+与 2026-11-13 相比，状态库从 schema 62 升至 64，新增 `session_model_ids` 和列表索引。历史库从 schema 8 升至 10，增加实时观察索引及 `thread_turns.client_turn_id`。补测核对了合成回合 ID 在 JSONL 与原生历史库中的一致性。检查时本机没有非空的 `session_model_ids` 样本，未验证这张表内容的跨机器保留。
+
+主要场景覆盖选择性导出、活动和归档记录、仅恢复历史、分叉祖先、项目名称及多根目录、205 条消息分页、重复导入、工作区重绑定、自动建目录、失败日志、自动与手动回滚、独立 SQLite 存储位置及服务商切换。附属对话按迁移前后原生接口返回的回合、消息 ID 和数据库父关系核对。CLI 测试原先直接比较 Windows 路径字符串，已改用 `os.path.samefile` 检查目录身份，两版均按这一标准复测。
+
+新测试 `tests/desktop_metadata.py` 使用合成工作区和权限记录。current.8 会更新 cwd，但 `permission_profile.file_system` 与 `file_system_sandbox_policy` 的历史路径保留原值。current.9 根据已声明的工作区映射这些路径，保留特殊根、读写类型、受保护子路径和通配符。用 current.8 先导入，再用相同备份和映射在 current.9 重试，项目和对话均未重复。该检查反映历史记录中的路径一致性，未评估未来执行任务时的操作系统权限。
+
+本地开发版通过格式检查、Clippy、61 项常规 Rust 测试和 1 项 GUI 原生流程。GUI 流程验证了选择性导出、预览、自动创建目录及导入。系统执行策略拦截了单独启动 GUI 窗口的检查，本次未做窗口或鼠标操作验收。所有导入、回滚和原生读回均使用独立合成数据，本机实际存储仅做只读结构检查。未向模型发送请求，未测试真实账号完整迁移、Ubuntu 实机、云端对话或附件实体复制。两端的发行包由 GitHub Actions 另行构建和校验。
+
+以下命令可在项目目录复测新版权限记录。将程序参数换为实际路径。省略 `--previous-bin` 可单独测试全新导入。
+
+```powershell
+python -B tests/desktop_metadata.py --codex-bin 'C:\path\codex.exe' --migrate-bin 'target\release\codex-migrate.exe' --previous-bin 'C:\current.8\codex-migrate.exe'
+```
+
+以下保留历次验证记录，其中引用的历史结果以对应版本为准。
+
 ## 2026-10-29 current.6 Windows 路径兼容修复
 
 本机更新为 Desktop `26.1023.6621.0` / `codex-cli 0.165.0-alpha.1.2`，state schema 62。current.5 的完整套件在第 5 项重复导入时失败；普通、归档、仅历史记录均能复现，回滚前后合成数据库和文件一致。

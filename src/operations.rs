@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -546,10 +547,9 @@ fn execute_import(
         let mut indexed_ids = Vec::new();
         let mut imported = 0;
         let mut refreshed_count = 0;
-        let mut skipped = 0;
         let mut installed = existing_by_id.clone();
         let mut runtime_providers = BTreeMap::new();
-        for planned in &plan.threads {
+        for (index, planned) in plan.threads.iter().enumerate() {
             let target = PathBuf::from(&planned.target_path);
             let mapped_cwd = PathBuf::from(&planned.mapped_cwd);
             if server.is_some() && !runtime_providers.contains_key(&planned.mapped_cwd) {
@@ -573,54 +573,30 @@ fn execute_import(
             let runtime_provider = runtime_providers
                 .get(&planned.mapped_cwd)
                 .map(String::as_str);
-            match planned.action {
-                MergeAction::SkipIdentical | MergeAction::KeepTargetLonger => {
-                    progress(format!("Refreshing Codex index for {}", planned.thread.id));
-                    let existing_bytes = fs::read(&target)?;
-                    let (rewritten, _) = rollout::rewrite_workspace_bytes(
-                        &existing_bytes,
-                        &mapped_cwd,
-                        &plan.mappings,
-                        planned.history_only,
-                    )?;
-                    let rewritten = rollout::prepare_runtime_history(
-                        &rewritten,
-                        runtime_provider,
-                        planned.resume_in_cli,
-                    )?;
-                    let rewritten = rollout::rebase_history_offsets(&rewritten, &installed)?;
-                    transaction.backup_replaced(&target)?;
-                    if existing_bytes != rewritten {
-                        fs::write(&target, &rewritten)?;
-                    }
-                    let actual = register_and_index(
-                        &mut environment,
-                        server.as_mut(),
-                        planned,
-                        &target,
-                        modern,
-                        &plan.mappings,
-                    )?;
-                    installed.insert(planned.thread.id.clone(), actual);
-                    indexed_ids.push(planned.thread.id.clone());
-                    refreshed_count += 1;
-                    skipped += 1;
-                    continue;
-                }
+            let refresh = match planned.action {
+                MergeAction::SkipIdentical | MergeAction::KeepTargetLonger => true,
+                MergeAction::Import | MergeAction::ReplaceWithLonger => false,
                 MergeAction::Conflict => unreachable!("conflicts are rejected before import"),
-                MergeAction::Import | MergeAction::ReplaceWithLonger => {}
-            }
-            progress(format!("Importing {}", planned.thread.id));
-            let fallback;
-            let source_bytes = match source_by_path.get(&planned.source_path) {
-                Some(bytes) => *bytes,
-                None => {
-                    fallback = fs::read(&planned.source_path)?;
-                    fallback.as_slice()
+            };
+            let disk_bytes;
+            let input = if refresh {
+                progress(format!("Refreshing Codex index for {}", planned.thread.id));
+                disk_bytes = fs::read(&target)?;
+                disk_bytes.as_slice()
+            } else {
+                progress(format!("Importing {}", planned.thread.id));
+                match source_by_path.get(&planned.source_path) {
+                    Some(bytes) => *bytes,
+                    None => {
+                        disk_bytes = fs::read(&planned.source_path)?;
+                        disk_bytes.as_slice()
+                    }
                 }
             };
+            // Both new and existing threads must use the same transformations,
+            // in particular when repairing metadata from an earlier import.
             let (bytes, _) = rollout::rewrite_workspace_bytes(
-                source_bytes,
+                input,
                 &mapped_cwd,
                 &plan.mappings,
                 planned.history_only,
@@ -628,31 +604,41 @@ fn execute_import(
             let bytes =
                 rollout::prepare_runtime_history(&bytes, runtime_provider, planned.resume_in_cli)?;
             let bytes = rollout::rebase_history_offsets(&bytes, &installed)?;
-            if planned.action == MergeAction::ReplaceWithLonger {
-                if let Some(previous) = existing_by_id.get(&planned.thread.id) {
-                    if previous != &target && previous.is_file() {
-                        transaction.backup_replaced(previous)?;
-                        fs::remove_file(previous)?;
+            if refresh {
+                // The native server may update the file even if the rewrite is a no-op.
+                transaction.backup_replaced(&target)?;
+                if input != bytes {
+                    fs::write(&target, &bytes)?;
+                }
+                refreshed_count += 1;
+            } else {
+                if planned.action == MergeAction::ReplaceWithLonger {
+                    if let Some(previous) = existing_by_id.get(&planned.thread.id) {
+                        if previous != &target && previous.is_file() {
+                            transaction.backup_replaced(previous)?;
+                            fs::remove_file(previous)?;
+                        }
                     }
                 }
+                if target.exists() {
+                    transaction.backup_replaced(&target)?;
+                } else {
+                    transaction.note_created(&target)?;
+                }
+                let staged = staging.join(index.to_string());
+                fs::write(&staged, bytes)?;
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                if target.exists() {
+                    fs::remove_file(&target)?;
+                }
+                fs::rename(&staged, &target).or_else(|_| {
+                    fs::copy(&staged, &target)?;
+                    fs::remove_file(&staged)
+                })?;
+                imported += 1;
             }
-            if target.exists() {
-                transaction.backup_replaced(&target)?;
-            } else {
-                transaction.note_created(&target)?;
-            }
-            let staged = staging.join(&planned.thread.id);
-            fs::write(&staged, bytes)?;
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            if target.exists() {
-                fs::remove_file(&target)?;
-            }
-            fs::rename(&staged, &target).or_else(|_| {
-                fs::copy(&staged, &target)?;
-                fs::remove_file(&staged)
-            })?;
             let actual = register_and_index(
                 &mut environment,
                 server.as_mut(),
@@ -663,7 +649,6 @@ fn execute_import(
             )?;
             installed.insert(planned.thread.id.clone(), actual);
             indexed_ids.push(planned.thread.id.clone());
-            imported += 1;
         }
         if !plan.threads.is_empty() {
             progress("Synchronizing Codex session index".to_owned());
@@ -782,7 +767,7 @@ fn execute_import(
         }
         // Drop releases all native DB handles before success or rollback.
         drop(server);
-        Ok((imported, refreshed_count, skipped))
+        Ok((imported, refreshed_count))
     })();
 
     // New schema families created by this runtime also belong to the rollback.
@@ -794,7 +779,7 @@ fn execute_import(
         ))),
     };
 
-    let (imported, refreshed, skipped) = match result {
+    let (imported, refreshed) = match result {
         Ok(result) => result,
         Err(error) => {
             progress("Import failed; restoring rollback snapshot".to_owned());
@@ -813,7 +798,7 @@ fn execute_import(
         transaction_id: transaction.record.id,
         imported,
         refreshed,
-        skipped,
+        skipped: refreshed,
     })
 }
 
@@ -828,9 +813,11 @@ fn register_and_index(
     let thread = &planned.thread;
     let cwd = Path::new(&planned.mapped_cwd);
     let history_only = planned.history_only;
-    let first = fs::read_to_string(rollout_path)?
+    let first = BufReader::new(fs::File::open(rollout_path)?)
         .lines()
         .next()
+        .transpose()?
+        .as_deref()
         .map(serde_json::from_str::<serde_json::Value>)
         .transpose()?
         .unwrap_or_default();
