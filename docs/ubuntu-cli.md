@@ -1,6 +1,6 @@
 # Ubuntu 24.04 与 Windows 双向迁移
 
-`1.1.0-current.9` 统一版本支持将 Windows ChatGPT Desktop 的**本地 Codex 对话**迁移到 Ubuntu 24.04 Codex CLI，也支持将 Ubuntu 的会话导出为同一备份格式，再由 Windows 导入。普通 ChatGPT 云端聊天导出不属于此格式。
+`1.1.0-current.10` 统一版本支持将 Windows ChatGPT Desktop 的**本地 Codex 对话**迁移到 Ubuntu 24.04 Codex CLI，也支持将 Ubuntu 的会话导出为同一备份格式，再由 Windows 导入。普通 ChatGPT 云端聊天导出不属于此格式。
 
 ## Ubuntu 安装和启动
 
@@ -73,7 +73,7 @@ GUI 的“导出对话”可勾选会话并保存到 `Codex_backup`。CLI：
   --map '/home/alice/Assets=D:\Assets' --dry-run
 ```
 
-Windows CLI 目标可显式使用 `--target cli`。Desktop 模式保留备份中的归档状态并注册原生项目；Linux 默认 `cli`，Windows/macOS 默认 `desktop`。建议两端都使用 current.9，尤其是相同 UUID 的重复/往返导入。旧版 current.6 没有 `--target` 参数，虽然能读取选择性备份，但不识别新增的元数据比较规则。
+Windows CLI 目标可显式使用 `--target cli`。Desktop 模式保留备份中的归档状态并注册原生项目；Linux 默认 `cli`，Windows/macOS 默认 `desktop`。建议两端都使用 current.10，尤其是相同 UUID 的重复/往返导入。旧版 current.6 没有 `--target` 参数，虽然能读取选择性备份，但不识别新增的元数据比较规则。
 
 ## 验证与限制
 

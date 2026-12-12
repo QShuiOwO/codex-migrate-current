@@ -4,6 +4,13 @@ All notable changes to this project will be documented here.
 
 The project uses semantic versioning where practical.
 
+## [1.1.0-current.10] - 2026-12-13
+
+- Redesign the desktop GUI around a three-step import flow. Drop a backup folder, browse for one or enter its path, then choose Desktop or CLI.
+- Search chats by title, project path or ID, filter by archive status and select matching chats in import, backup and HTML export. The footer counts hidden selections and identifies required parent chats.
+- Separate per-backup rollback from bulk deletion. Refreshing the list leaves deletion checkboxes empty. Changing the local Codex folder clears stale previews, diagnostics and rollback choices.
+- Improve small-window layouts, path and timestamp readability, log access and bilingual labels. Add six automated GUI interaction tests.
+
 ## [1.1.0-current.9] - 2026-12-12
 
 **GPT 6.3 Astra Max** assisted with compatibility analysis, the fix, code cleanup and regression tests.

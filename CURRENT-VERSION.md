@@ -1,5 +1,11 @@
 # Windows / Ubuntu 统一适配版
 
+## current.10 图形界面更新（2026-12-13）
+
+[下载 Windows 和 Ubuntu 预发布版](https://github.com/QShuiOwO/codex-migrate-current/releases/tag/v1.1.0-current.10)。Windows 提供单文件 EXE 和含命令行工具的 ZIP，Ubuntu 24.04 提供 x64 压缩包。
+
+新版支持拖放备份、三步导入、对话搜索和归档筛选。筛选后的全选仅作用于匹配项。底部可核对筛选外的已选数量和备份所需的父对话。备份回滚改为逐条操作，删除前需单独勾选并确认。迁移引擎和备份格式沿用 current.9。
+
 ## current.9 兼容性更新（2026-12-12）
 
 **本次更新使用了 GPT 6.3 Astra Max 辅助开发。** [下载 Windows 和 Ubuntu 预发布版](https://github.com/QShuiOwO/codex-migrate-current/releases/tag/v1.1.0-current.9)。
