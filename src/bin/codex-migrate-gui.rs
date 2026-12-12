@@ -19,14 +19,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-const ACCENT: Color32 = Color32::from_rgb(31, 111, 104);
-const TEXT: Color32 = Color32::from_rgb(39, 45, 48);
-const MUTED: Color32 = Color32::from_rgb(91, 101, 105);
-const BORDER: Color32 = Color32::from_rgb(220, 222, 218);
-const SURFACE: Color32 = Color32::from_rgb(255, 255, 253);
-const BACKGROUND: Color32 = Color32::from_rgb(246, 247, 244);
-const WARNING: Color32 = Color32::from_rgb(159, 101, 38);
-const DANGER: Color32 = Color32::from_rgb(174, 65, 58);
+#[path = "gui/choose.rs"]
+mod choose;
+#[path = "gui/sessions.rs"]
+mod sessions;
+use sessions::{selection_summary, session_list, SessionFilter};
+#[path = "gui/design.rs"]
+mod design;
+use design::*;
+
 #[cfg(feature = "standalone")]
 const STANDALONE_NOTICES: &str = include_str!(concat!(env!("OUT_DIR"), "/standalone-notices.txt"));
 #[cfg(target_os = "windows")]
@@ -37,6 +38,14 @@ const OPTICAL_TEXT_OFFSET_Y: f32 = 3.0;
 #[derive(Clone, Copy)]
 enum LineIcon {
     Brand,
+    Desktop,
+    Terminal,
+    Search,
+    Close,
+    Refresh,
+    Arrow,
+    Shield,
+    Edit,
     Import,
     Export,
     Recovery,
@@ -57,8 +66,9 @@ fn main() -> eframe::Result<()> {
         concat!("Codex Migrate ", env!("CARGO_PKG_VERSION")),
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1240.0, 820.0])
-                .with_min_inner_size([980.0, 680.0])
+                .with_inner_size([1160.0, 760.0])
+                .with_min_inner_size([900.0, 600.0])
+                .with_drag_and_drop(true)
                 .with_icon(icon),
             ..Default::default()
         },
@@ -238,18 +248,26 @@ struct MigrationApp {
     page: Page,
     step: ImportStep,
     source_folder: String,
+    edit_source: bool,
+    import_filter: SessionFilter,
+    export_filter: SessionFilter,
+    html_filter: SessionFilter,
+    html_loaded: bool,
+    repair_loaded: bool,
+    transactions_loaded: bool,
     target_folder: String,
     export_source: String,
     export_parent: String,
-    export_scan_source: Option<String>,
+    export_visited: bool,
     export_catalog: Option<SourceCatalog>,
     export_projects: Vec<UiProject>,
-    catalog: Option<SourceCatalog>,
     projects: Vec<UiProject>,
     repair_projects: Vec<UiProject>,
     html_projects: Vec<UiProject>,
     html_export_folder: String,
     show_all_repair_projects: bool,
+    repair_parent_source: String,
+    repair_parent_target: String,
     parent_source: String,
     parent_target: String,
     plan: Option<ImportPlan>,
@@ -283,15 +301,26 @@ impl MigrationApp {
             .unwrap_or_else(|_| PathBuf::from(".codex"))
             .to_string_lossy()
             .into_owned();
-        let settings = AppSettings::load();
-        let system_chinese = settings::system_is_chinese();
-        let chinese = matches!(settings.language, LanguagePreference::Chinese)
-            || matches!(settings.language, LanguagePreference::System) && system_chinese;
+        Self::from_settings(
+            default_home,
+            AppSettings::load(),
+            settings::system_is_chinese(),
+        )
+    }
+
+    fn from_settings(default_home: String, settings: AppSettings, system_chinese: bool) -> Self {
         Self {
             import_target: ImportTarget::for_platform(),
             page: Page::Import,
             step: ImportStep::Choose,
             source_folder: String::new(),
+            edit_source: false,
+            import_filter: SessionFilter::default(),
+            export_filter: SessionFilter::default(),
+            html_filter: SessionFilter::default(),
+            html_loaded: false,
+            repair_loaded: false,
+            transactions_loaded: false,
             target_folder: default_home.clone(),
             export_source: default_home,
             export_parent: dirs::download_dir()
@@ -299,15 +328,16 @@ impl MigrationApp {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .to_string_lossy()
                 .into_owned(),
-            export_scan_source: None,
+            export_visited: false,
             export_catalog: None,
             export_projects: Vec::new(),
-            catalog: None,
             projects: Vec::new(),
             repair_projects: Vec::new(),
             html_projects: Vec::new(),
             html_export_folder: String::new(),
             show_all_repair_projects: false,
+            repair_parent_source: String::new(),
+            repair_parent_target: String::new(),
             parent_source: String::new(),
             parent_target: String::new(),
             plan: None,
@@ -317,12 +347,7 @@ impl MigrationApp {
             selected_transactions: BTreeSet::new(),
             busy: false,
             receiver: None,
-            status: tr(
-                chinese,
-                "请选择旧设备 Codex 文件夹开始迁移",
-                "Choose the old Codex folder to begin",
-            )
-            .to_owned(),
+            status: String::new(),
             logs: Vec::new(),
             show_logs: false,
             error: None,
@@ -352,6 +377,7 @@ impl MigrationApp {
         }
         let (sender, receiver) = mpsc::channel();
         self.busy = true;
+        self.status = tr(self.chinese(), "正在处理…", "Working…").to_owned();
         self.error = None;
         self.success = None;
         self.receiver = Some(receiver);
@@ -375,6 +401,13 @@ impl MigrationApp {
                     self.busy = false;
                     self.receiver = None;
                     self.apply_result(*result);
+                    if !self.busy
+                        && self.error.is_none()
+                        && !self.status.is_empty()
+                        && self.logs.last() != Some(&self.status)
+                    {
+                        self.logs.push(self.status.clone());
+                    }
                 }
             }
         }
@@ -388,6 +421,8 @@ impl MigrationApp {
         match result {
             TaskResult::Scan(result) => match result {
                 Ok(catalog) => {
+                    self.import_filter = SessionFilter::default();
+                    self.parent_target.clear();
                     self.projects = catalog
                         .projects
                         .iter()
@@ -400,15 +435,14 @@ impl MigrationApp {
                     )
                     .unwrap_or_default();
                     self.status = format!(
-                        "{} {} {}、{} {}",
+                        "{} {} {} · {} {}",
                         tr(zh, "已读取", "Loaded"),
                         self.projects.len(),
                         tr(zh, "个项目", "projects"),
                         catalog.thread_count,
-                        tr(zh, "个会话", "sessions")
+                        tr(zh, "条对话", "chats")
                     );
                     self.success = Some(self.status.clone());
-                    self.catalog = Some(catalog);
                     self.plan = None;
                     self.step = ImportStep::Select;
                 }
@@ -416,51 +450,52 @@ impl MigrationApp {
             },
             TaskResult::RepairScan(result) => match result {
                 Ok(catalog) => {
+                    self.repair_loaded = true;
+                    self.repair_parent_target.clear();
                     self.repair_projects = catalog.projects.iter().map(project_to_ui).collect();
                     for project in &mut self.repair_projects {
                         project.set_selected(project_has_path_problem(project));
                     }
-                    self.parent_source = common_parent(
+                    self.repair_parent_source = common_parent(
                         self.repair_projects
                             .iter()
                             .map(|project| project.original_cwd.as_str()),
                     )
                     .unwrap_or_default();
                     self.status = format!(
-                        "{} {}，{} {}",
+                        "{} {} {} · {} {}",
                         tr(zh, "已读取", "Loaded"),
                         self.repair_projects.len(),
                         tr(zh, "个项目", "projects"),
-                        catalog.thread_count
+                        catalog.thread_count,
+                        tr(zh, "条对话", "chats")
                     );
                 }
                 Err(error) => self.fail(error),
             },
             TaskResult::HtmlScan(result) => match result {
                 Ok(catalog) => {
-                    self.html_projects = catalog.projects.iter().map(project_to_ui).collect();
-                    set_projects_selected(&mut self.html_projects, false);
+                    self.html_loaded = true;
+                    self.html_filter = SessionFilter::default();
+                    self.html_projects = unselected_projects(&catalog);
                     self.status = format!(
                         "{} {} {}",
                         tr(zh, "已读取", "Loaded"),
                         catalog.thread_count,
-                        tr(zh, "个本机会话", "local sessions")
+                        tr(zh, "条本机对话", "local chats")
                     );
                 }
                 Err(error) => self.fail(error),
             },
             TaskResult::ExportScan(result) => match result {
                 Ok(catalog) => {
+                    self.export_filter = SessionFilter::default();
                     self.export_projects = unselected_projects(&catalog);
                     self.status = format!(
                         "{} {} {}",
                         tr(zh, "已读取", "Loaded"),
                         catalog.thread_count,
-                        tr(
-                            zh,
-                            "个本机对话，请选择要导出的记录",
-                            "local conversations; select those to export"
-                        )
+                        tr(zh, "条本机对话", "local chats")
                     );
                     self.export_catalog = Some(catalog);
                 }
@@ -498,7 +533,7 @@ impl MigrationApp {
                             "{}: {} {}",
                             tr(zh, "预览完成", "Preview ready"),
                             plan.threads.len(),
-                            tr(zh, "个会话", "sessions")
+                            tr(zh, "条对话", "chats")
                         );
                         self.success = Some(self.status.clone());
                         self.plan = Some(plan);
@@ -523,9 +558,8 @@ impl MigrationApp {
                         tr(zh, "回滚事务", "Rollback transaction"),
                         summary.transaction_id
                     ));
-                    self.selected_transaction = Some(summary.transaction_id.clone());
                     self.import_completion = Some(summary);
-                    self.refresh_transactions();
+                    self.transactions_loaded = false;
                 }
                 Err(error) => self.fail(error),
             },
@@ -561,7 +595,7 @@ impl MigrationApp {
                             "{} {} {}",
                             tr(zh, "已导出", "Exported"),
                             summary.exported,
-                            tr(zh, "个会话", "sessions")
+                            tr(zh, "条对话", "chats")
                         ),
                         detail,
                     });
@@ -619,18 +653,14 @@ impl MigrationApp {
             },
             TaskResult::Transactions(result) => match result {
                 Ok(transactions) => {
-                    if self.selected_transaction.as_ref().is_none_or(|selected| {
-                        !transactions
-                            .iter()
-                            .any(|transaction| &transaction.id == selected)
-                    }) {
-                        self.selected_transaction =
-                            transactions.first().map(|value| value.id.clone());
-                    }
-                    self.selected_transactions = transactions
-                        .iter()
-                        .map(|transaction| transaction.id.clone())
-                        .collect();
+                    self.selected_transaction = None;
+                    self.transactions_loaded = true;
+                    self.selected_transactions.clear();
+                    self.status = if zh {
+                        format!("已读取 {} 个回滚备份", transactions.len())
+                    } else {
+                        format!("Loaded {} rollback backups", transactions.len())
+                    };
                     self.transactions = transactions;
                 }
                 Err(error) => self.fail(error),
@@ -741,8 +771,8 @@ impl MigrationApp {
     fn apply_parent_mapping(&mut self) {
         apply_parent_mapping_to(
             &mut self.repair_projects,
-            &self.parent_source,
-            &self.parent_target,
+            &self.repair_parent_source,
+            &self.repair_parent_target,
         );
     }
 
@@ -813,7 +843,18 @@ impl MigrationApp {
 
     fn scan_export(&mut self) {
         let source = self.export_source.trim().to_owned();
-        self.export_scan_source = Some(source.clone());
+        self.export_visited = true;
+        if source.is_empty() {
+            self.error = Some(
+                tr(
+                    self.chinese(),
+                    "请先选择对话来源",
+                    "Choose a source folder first",
+                )
+                .into(),
+            );
+            return;
+        }
         self.export_catalog = None;
         self.export_projects.clear();
         self.start_task(move |sender| {
@@ -904,13 +945,6 @@ impl MigrationApp {
         self.projects.iter().map(UiProject::selected_count).sum()
     }
 
-    fn project_count(&self) -> usize {
-        self.projects
-            .iter()
-            .filter(|project| project.selected_count() > 0)
-            .count()
-    }
-
     fn pending_mapping_count(&self) -> usize {
         self.projects
             .iter()
@@ -918,64 +952,62 @@ impl MigrationApp {
             .sum()
     }
 
-    fn all_state(&self) -> CheckState {
-        let selected = self.selected_count();
-        let total = self
-            .projects
-            .iter()
-            .map(|project| project.sessions.len())
-            .sum::<usize>();
-        match selected {
-            0 => CheckState::None,
-            value if value == total && total > 0 => CheckState::All,
-            _ => CheckState::Partial,
-        }
-    }
-
-    fn set_all(&mut self, selected: bool) {
-        for project in &mut self.projects {
-            project.set_selected(selected);
-        }
-        self.plan = None;
-        if self.step == ImportStep::Preview {
-            self.step = ImportStep::Select;
-        }
-    }
-
     fn sidebar(&mut self, context: &egui::Context) {
         let zh = self.chinese();
+        let old_page = self.page;
         egui::SidePanel::left("sidebar")
-            .exact_width(210.0)
-            .frame(egui::Frame::new().fill(Color32::from_rgb(250, 250, 248)))
+            .resizable(false)
+            .exact_width(if context.screen_rect().width() < 1020.0 {
+                182.0
+            } else {
+                208.0
+            })
+            .frame(
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .inner_margin(Margin::symmetric(14, 20)),
+            )
             .show(context, |ui| {
-                ui.add_space(24.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    line_icon(ui, LineIcon::Brand, 22.0, ACCENT);
-                    ui.add_space(4.0);
-                    optical_label(
-                        ui,
-                        RichText::new("Codex Migrate")
-                            .size(17.0)
-                            .strong()
-                            .color(TEXT),
-                    );
+                    ui.add_space(3.0);
+                    line_icon(ui, LineIcon::Brand, 32.0, ACCENT);
+                    ui.label(heading(
+                        "Codex Migrate",
+                        if ui.available_width() < 122.0 {
+                            14.0
+                        } else {
+                            16.0
+                        },
+                    ));
                 });
-                ui.add_space(30.0);
+                if self.busy {
+                    ui.disable();
+                }
+                ui.add_space(28.0);
+                nav_group(ui, tr(zh, "对话迁移", "MIGRATION"));
                 nav_button(
                     ui,
                     &mut self.page,
                     Page::Import,
                     LineIcon::Import,
-                    tr(zh, "导入会话", "Import sessions"),
+                    tr(zh, "导入对话", "Import chats"),
                 );
                 nav_button(
                     ui,
                     &mut self.page,
                     Page::Export,
                     LineIcon::Export,
-                    tr(zh, "导出对话", "Export sessions"),
+                    tr(zh, "导出对话", "Export chats"),
                 );
+                nav_button(
+                    ui,
+                    &mut self.page,
+                    Page::Html,
+                    LineIcon::Html,
+                    tr(zh, "导出 HTML", "Export HTML"),
+                );
+                ui.add_space(20.0);
+                nav_group(ui, tr(zh, "维护工具", "TOOLS"));
                 nav_button(
                     ui,
                     &mut self.page,
@@ -986,96 +1018,79 @@ impl MigrationApp {
                 nav_button(
                     ui,
                     &mut self.page,
-                    Page::Html,
-                    LineIcon::Html,
-                    tr(zh, "导出 HTML", "Export HTML"),
-                );
-                nav_button(
-                    ui,
-                    &mut self.page,
                     Page::Recovery,
                     LineIcon::Recovery,
                     tr(zh, "诊断与回滚", "Diagnostics"),
                 );
-                nav_button(
-                    ui,
-                    &mut self.page,
-                    Page::Settings,
-                    LineIcon::Settings,
-                    tr(zh, "设置", "Settings"),
-                );
-                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.add_space(18.0);
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     ui.horizontal(|ui| {
-                        ui.add_space(16.0);
+                        ui.add_space(10.0);
                         ui.label(
-                            RichText::new(format!(
-                                "v{} · {}",
-                                env!("CARGO_PKG_VERSION"),
-                                tr(zh, "V1 开发版", "V1")
-                            ))
-                            .small()
-                            .color(MUTED),
+                            RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .size(12.0)
+                                .color(MUTED),
                         );
                     });
+                    ui.add_space(5.0);
+                    nav_button(
+                        ui,
+                        &mut self.page,
+                        Page::Settings,
+                        LineIcon::Settings,
+                        tr(zh, "设置", "Settings"),
+                    );
+                    ui.add_space(6.0);
+                    divider(ui);
                 });
             });
+        if self.page != old_page && !self.busy {
+            self.status.clear();
+            self.error = None;
+            self.success = None;
+            if self.page == Page::Recovery {
+                self.refresh_transactions();
+            }
+        }
     }
 
-    fn top_status(&mut self, context: &egui::Context) {
+    fn status_bar(&mut self, context: &egui::Context) {
         let zh = self.chinese();
-        egui::TopBottomPanel::top("top_status")
+        egui::TopBottomPanel::bottom("status")
+            .resizable(false)
+            .exact_height(42.0)
             .frame(
                 egui::Frame::new()
                     .fill(SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
-                    .inner_margin(Margin::symmetric(24, 13)),
+                    .inner_margin(Margin::symmetric(20, 7)),
             )
             .show(context, |ui| {
-                ui.horizontal(|ui| {
-                    if self.busy {
-                        ui.spinner();
-                    } else {
-                        line_icon(ui, LineIcon::Check, 17.0, ACCENT);
-                    }
-                    optical_label(ui, RichText::new(&self.status).size(14.0).color(TEXT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_text_button(
-                            ui,
-                            LineIcon::Logs,
-                            if self.show_logs {
-                                tr(zh, "收起日志", "Hide logs")
-                            } else {
-                                tr(zh, "查看日志", "View logs")
-                            },
-                        )
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if link_button(ui, Some(LineIcon::Logs), tr(zh, "运行日志", "Activity log"))
                         .clicked()
-                        {
-                            self.show_logs = !self.show_logs;
+                    {
+                        self.show_logs = true;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let (color, message) = if let Some(error) = self.error.as_deref() {
+                            (DANGER, error)
+                        } else if self.status.is_empty() {
+                            (MUTED, tr(zh, "就绪", "Ready"))
+                        } else {
+                            (TEXT, self.success.as_deref().unwrap_or(&self.status))
+                        };
+                        if self.busy {
+                            ui.add(egui::Spinner::new().size(15.0).color(ACCENT));
+                        } else if self.error.is_some() {
+                            line_icon(ui, LineIcon::Warning, 16.0, DANGER);
+                        } else {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 5.5, ACTIVE);
+                            ui.painter().circle_filled(rect.center(), 3.2, ACCENT);
                         }
-                        ui.label(
-                            RichText::new(format!(
-                                "{}: {}",
-                                tr(zh, "本机 Codex", "Local Codex"),
-                                self.target_folder
-                            ))
-                            .small()
-                            .color(MUTED),
-                        );
+                        truncated(ui, message, 12.5, color);
                     });
                 });
-                if let Some(error) = &self.error {
-                    ui.add_space(6.0);
-                    status_message(ui, LineIcon::Warning, DANGER, error);
-                }
-                if let Some(success) = self
-                    .success
-                    .as_ref()
-                    .filter(|success| success.as_str() != self.status.as_str())
-                {
-                    ui.add_space(6.0);
-                    status_message(ui, LineIcon::Check, ACCENT, success);
-                }
             });
     }
 
@@ -1084,10 +1099,11 @@ impl MigrationApp {
             return;
         }
         let zh = self.chinese();
-        egui::TopBottomPanel::bottom("logs")
-            .resizable(true)
-            .default_height(150.0)
+        let response = egui::Modal::new(egui::Id::new("logs"))
+            .backdrop_color(Color32::from_black_alpha(75))
+            .frame(panel().inner_margin(20.0))
             .show(context, |ui| {
+                ui.set_width((context.screen_rect().width() - 96.0).min(820.0));
                 ui.horizontal(|ui| {
                     line_icon(ui, LineIcon::Logs, 16.0, MUTED);
                     optical_label(
@@ -1098,6 +1114,10 @@ impl MigrationApp {
                             .color(TEXT),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_only_button(ui, LineIcon::Close, tr(zh, "关闭", "Close")).clicked()
+                        {
+                            self.show_logs = false;
+                        }
                         if secondary_button(ui, None, tr(zh, "清空", "Clear")).clicked() {
                             self.logs.clear();
                         }
@@ -1121,1054 +1141,555 @@ impl MigrationApp {
                         }
                     });
                 });
+                divider(ui);
                 egui::ScrollArea::vertical()
+                    .max_height(context.screen_rect().height() * 0.54)
+                    .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
+                        if self.logs.is_empty() {
+                            blank_state(ui, LineIcon::Logs, tr(zh, "暂无日志", "No activity yet"));
+                        }
                         for line in &self.logs {
-                            ui.label(RichText::new(line).monospace().small());
+                            ui.add(
+                                egui::Label::new(RichText::new(line).monospace().size(13.0))
+                                    .wrap()
+                                    .selectable(true),
+                            );
                         }
                     });
             });
-    }
-
-    fn import_page(&mut self, ui: &mut egui::Ui) {
-        let zh = self.chinese();
-        page_title(
-            ui,
-            tr(zh, "选择要导入的项目与会话", "Choose projects and sessions"),
-            tr(
-                zh,
-                "读取旧设备 Codex 文件夹，映射项目目录，并按需选择历史会话。",
-                "Read an old Codex folder, map project directories, and select sessions.",
-            ),
-        );
-        stepper(ui, self.step, zh);
-        ui.add_space(16.0);
-        match self.step {
-            ImportStep::Choose => self.choose_step(ui),
-            ImportStep::Select => self.select_step(ui),
-            ImportStep::Preview => self.preview_step(ui),
+        if response.should_close() {
+            self.show_logs = false;
         }
-    }
-
-    fn choose_step(&mut self, ui: &mut egui::Ui) {
-        let zh = self.chinese();
-        card(ui, |ui| {
-            ui.strong(tr(zh, "来源与目标", "Source and target"));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(tr(zh, "导入后使用", "Continue in"));
-                ui.selectable_value(&mut self.import_target, ImportTarget::Cli, "Codex CLI");
-                ui.selectable_value(
-                    &mut self.import_target,
-                    ImportTarget::Desktop,
-                    "ChatGPT Desktop",
-                );
-            });
-            if self.import_target == ImportTarget::Cli {
-                ui.label(tr(zh,
-                    "选择本机工作文件夹后，可在该文件夹的终端运行 codex resume。所选归档会话将恢复为活动会话。",
-                    "Choose local work folders, then run codex resume in each folder. Selected archived sessions become active."));
-            }
-            ui.add_space(14.0);
-            folder_row(
-                ui,
-                tr(zh, "旧设备 Codex 文件夹", "Old Codex folder"),
-                &mut self.source_folder,
-                tr(zh, "选择来源文件夹", "Choose source"),
-            );
-            ui.add_space(14.0);
-            folder_row(
-                ui,
-                tr(zh, "本机 Codex 文件夹", "Local Codex folder"),
-                &mut self.target_folder,
-                tr(zh, "更改目标文件夹", "Change target"),
-            );
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr(
-                        zh,
-                        "支持 Windows / Ubuntu 的 backup、Codex_backup、Codex 和 .codex 文件夹",
-                        "Supports Windows / Ubuntu backup, Codex_backup, Codex and .codex folders",
-                    ))
-                    .small()
-                    .color(MUTED),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_action(
-                        ui,
-                        tr(zh, "读取项目与会话", "Load projects and sessions"),
-                        !self.busy && !self.source_folder.is_empty(),
-                    )
-                    .clicked()
-                    {
-                        self.scan();
-                    }
-                });
-            });
-        });
     }
 
     fn select_step(&mut self, ui: &mut egui::Ui) {
         let zh = self.chinese();
-        let selected = self.selected_count();
-        let pending = self.pending_mapping_count();
-        let all_state = self.all_state();
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr(zh, "父目录映射", "Parent mapping"))
-                    .size(13.0)
-                    .strong(),
-            );
-            ui.text_edit_singleline(&mut self.parent_source);
-            ui.label("→");
-            ui.text_edit_singleline(&mut self.parent_target);
-            if icon_only_button(
-                ui,
-                LineIcon::Folder,
-                tr(zh, "选择新父目录", "Choose parent"),
-            )
-            .clicked()
-            {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    self.parent_target = path.to_string_lossy().into_owned();
-                }
-            }
-            if secondary_button(ui, None, tr(zh, "自动匹配", "Auto match")).clicked() {
-                self.apply_import_parent_mapping();
-            }
-        });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            badge(
-                ui,
-                &format!("{} {}", self.projects.len(), tr(zh, "个项目", "projects")),
-                false,
-            );
-            badge(
-                ui,
-                &format!(
-                    "{} {}",
-                    self.projects
-                        .iter()
-                        .map(|project| project.sessions.len())
-                        .sum::<usize>(),
-                    tr(zh, "个会话", "sessions")
-                ),
-                false,
-            );
-            badge(
-                ui,
-                &format!("{} {}", tr(zh, "已选择", "Selected"), selected),
-                true,
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if selection_control(ui, all_state, tr(zh, "全选", "Select all")).clicked() {
-                    self.set_all(all_state != CheckState::All);
-                }
-            });
-        });
-        ui.add_space(10.0);
-
-        let available = ui.available_rect_before_wrap();
-        let action_height = 62.0;
-        let gap = 10.0;
-        let list_height = (available.height() - action_height - gap).max(120.0);
-        let list_rect =
-            Rect::from_min_size(available.min, Vec2::new(available.width(), list_height));
-        let action_rect = Rect::from_min_size(
-            Pos2::new(available.min.x, list_rect.max.y + gap),
-            Vec2::new(available.width(), action_height),
+        if parent_mapping(ui, &mut self.parent_source, &mut self.parent_target, zh) {
+            self.apply_import_parent_mapping();
+        }
+        ui.add_space(3.0);
+        let hidden = session_list(
+            ui,
+            &mut self.projects,
+            &mut self.import_filter,
+            Page::Import,
+            zh,
         );
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("project_session_list")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    for project_index in 0..self.projects.len() {
-                        self.project_card(ui, project_index);
-                        ui.add_space(10.0);
-                    }
-                });
-        });
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(action_rect), |ui| {
-            sticky_action_bar(ui, |ui| {
-                if selection_control(
+        let pending = self.pending_mapping_count();
+        let selected = self.selected_count();
+        sticky_action_bar(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary_action(
                     ui,
-                    all_state,
-                    tr(zh, "全选项目与会话", "Select all projects and sessions"),
+                    tr(zh, "预览导入", "Preview import"),
+                    selected > 0 && pending == 0 && !self.busy,
                 )
                 .clicked()
                 {
-                    self.set_all(all_state != CheckState::All);
+                    self.preview();
                 }
-                ui.separator();
-                ui.label(
-                    RichText::new(format!(
-                        "{} {} {}、{} {} · {} {}",
-                        tr(zh, "已选", "Selected"),
-                        self.project_count(),
-                        tr(zh, "个项目", "projects"),
-                        selected,
-                        tr(zh, "个会话", "sessions"),
-                        pending,
-                        tr(zh, "个路径待处理", "paths pending")
-                    ))
-                    .size(13.0)
-                    .color(if pending > 0 { WARNING } else { MUTED }),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_action(
-                        ui,
-                        &format!("{} ({})", tr(zh, "预览导入", "Preview import"), selected),
-                        selected > 0 && pending == 0 && !self.busy,
-                    )
-                    .clicked()
-                    {
-                        self.preview();
-                    }
-                    if secondary_button(ui, None, tr(zh, "重新选择目录", "Choose folders again"))
-                        .clicked()
-                    {
-                        self.step = ImportStep::Choose;
+                if secondary_button(ui, None, tr(zh, "上一步", "Back")).clicked() {
+                    self.step = ImportStep::Choose;
+                    self.plan = None;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    selection_summary(ui, &mut self.projects, hidden, zh);
+                    if pending > 0 {
+                        let hint = if zh {
+                            format!("{pending} 个目录待指定")
+                        } else {
+                            format!("{pending} pending")
+                        };
+                        truncated(ui, &hint, 12.5, WARNING);
                     }
                 });
             });
         });
-        ui.allocate_rect(available, Sense::hover());
-    }
-
-    fn project_card(&mut self, ui: &mut egui::Ui, index: usize) {
-        let zh = self.chinese();
-        let project = &mut self.projects[index];
-        let state = project.state();
-        let selected = project.selected_count();
-        let total = project.sessions.len();
-        let required_extra_roots = project.required_extra_roots();
-        egui::Frame::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(9.0)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::Frame::new()
-                    .fill(if state == CheckState::None {
-                        SURFACE
-                    } else {
-                        Color32::from_rgb(241, 248, 246)
-                    })
-                    .corner_radius(9.0)
-                    .inner_margin(Margin::symmetric(16, 12))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if selection_control(ui, state, "").clicked() {
-                                project.set_selected(state != CheckState::All);
-                                self.plan = None;
-                            }
-                            if icon_only_button(
-                                ui,
-                                if project.expanded {
-                                    LineIcon::ChevronDown
-                                } else {
-                                    LineIcon::ChevronRight
-                                },
-                                tr(zh, "展开或折叠项目", "Expand or collapse project"),
-                            )
-                            .clicked()
-                            {
-                                project.expanded = !project.expanded;
-                            }
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(tr(zh, "旧设备项目", "Old project"))
-                                        .size(12.0)
-                                        .color(MUTED),
-                                );
-                                ui.label(
-                                    RichText::new(&project.original_cwd)
-                                        .size(15.0)
-                                        .strong()
-                                        .color(TEXT),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} {} · {} {}",
-                                        total,
-                                        tr(zh, "个会话", "sessions"),
-                                        tr(zh, "已选择", "selected"),
-                                        selected
-                                    ))
-                                    .size(12.0)
-                                    .color(MUTED),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if icon_text_button(
-                                    ui,
-                                    LineIcon::Folder,
-                                    tr(zh, "选择文件夹", "Choose folder"),
-                                )
-                                .clicked()
-                                {
-                                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                                        project.target_path = path.to_string_lossy().into_owned();
-                                        project.history_only = false;
-                                        self.plan = None;
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(56.0);
-                            line_icon(ui, LineIcon::Folder, 15.0, MUTED);
-                            ui.label(
-                                RichText::new(tr(zh, "本机项目", "Local project"))
-                                    .size(12.0)
-                                    .color(MUTED),
-                            );
-                            ui.label(if project.history_only {
-                                RichText::new(tr(zh, "仅恢复历史", "History only"))
-                                    .size(13.0)
-                                    .color(ACCENT)
-                            } else if project.target_path.is_empty() {
-                                RichText::new(tr(zh, "尚未映射", "Not mapped"))
-                                    .size(13.0)
-                                    .color(WARNING)
-                            } else {
-                                RichText::new(&project.target_path).size(13.0).color(TEXT)
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut history = project.history_only;
-                                if bool_control(
-                                    ui,
-                                    &mut history,
-                                    tr(zh, "仅恢复历史", "History only"),
-                                )
-                                .on_hover_text(tr(
-                                    zh,
-                                    "不绑定实际项目目录，仅恢复可查看的会话历史",
-                                    "Restore viewable history without binding a real project folder",
-                                ))
-                                    .changed()
-                                {
-                                    project.history_only = history;
-                                    self.plan = None;
-                                }
-                            });
-                        });
-                        if selected > 0 && !project.history_only && !required_extra_roots.is_empty() {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(tr(zh,
-                                "记录还使用了以下目录；不存在时将在导入时自动创建，也可以更改位置：",
-                                "These additional folders will be created during import if missing. You can change their locations:")).small().color(MUTED));
-                            for (old, target) in project.extra_roots.iter_mut().filter(|(old, _)| required_extra_roots.contains(*old)) {
-                                ui.label(RichText::new(old).small());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(if target.is_empty() {
-                                        tr(zh, "尚未映射", "Not mapped")
-                                    } else if normalize(target) == normalize(old) {
-                                        tr(zh, "使用原目录", "Use original folder")
-                                    } else {
-                                        target.as_str()
-                                    });
-                                    if !target.is_empty() && !Path::new(target).exists() {
-                                        ui.label(RichText::new(tr(zh, "导入时自动创建", "Create during import")).small().color(MUTED));
-                                    }
-                                    if secondary_button(ui, Some(LineIcon::Folder), tr(zh, "选择文件夹", "Choose folder")).clicked() {
-                                        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                                            *target = path.to_string_lossy().into_owned();
-                                            self.plan = None;
-                                        }
-                                    }
-                                    if !project.target_path.is_empty() && secondary_button(ui, None, tr(zh, "使用项目目录", "Use project folder")).clicked() {
-                                        *target = project.target_path.clone();
-                                        self.plan = None;
-                                    }
-                                });
-                            }
-                        }
-                        if selected > 0 && project.pending_import_path_count() > 0 {
-                            ui.add_space(8.0);
-                            status_message(
-                                ui,
-                                LineIcon::Warning,
-                                WARNING,
-                                tr(
-                                    zh,
-                                    "请为所有待处理目录选择本机文件夹（包括额外目录），或设为仅恢复历史",
-                                    "Choose local folders for all pending paths, including additional folders, or enable history-only mode",
-                                ),
-                            );
-                        }
-                    });
-                if project.expanded {
-                    ui.add_space(4.0);
-                    for session in &mut project.sessions {
-                        ui.horizontal(|ui| {
-                            ui.add_space(56.0);
-                            let mut selected = session.selected;
-                            if bool_control(ui, &mut selected, "").changed() {
-                                session.selected = selected;
-                                self.plan = None;
-                            }
-                            ui.vertical(|ui| {
-                                ui.label(if session.source.thread.title.is_empty() {
-                                    RichText::new(tr(zh, "未命名会话", "Untitled session"))
-                                        .size(14.0)
-                                        .strong()
-                                        .color(TEXT)
-                                } else {
-                                    RichText::new(&session.source.thread.title)
-                                        .size(14.0)
-                                        .strong()
-                                        .color(TEXT)
-                                });
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}  ·  {}",
-                                        format_date(session.source.thread.updated_at),
-                                        if session.source.thread.archived {
-                                            tr(zh, "已归档", "Archived")
-                                        } else {
-                                            tr(zh, "活动会话", "Active")
-                                        }
-                                    ))
-                                    .size(12.0)
-                                    .color(MUTED),
-                                );
-                            });
-                        });
-                        ui.add_space(7.0);
-                    }
-                    ui.add_space(6.0);
-                }
-            });
     }
 
     fn preview_step(&mut self, ui: &mut egui::Ui) {
         let zh = self.chinese();
-        let Some(plan) = self.plan.clone() else {
+        let Some(plan) = self.plan.as_ref() else {
             self.step = ImportStep::Select;
             return;
         };
-        let import_count = plan
-            .threads
-            .iter()
-            .filter(|thread| {
-                matches!(
-                    thread.action,
-                    MergeAction::Import | MergeAction::ReplaceWithLonger
-                )
-            })
-            .count();
-        let skip_count = plan.threads.len() - import_count;
-        ui.horizontal(|ui| {
-            summary_metric(ui, tr(zh, "选择会话", "Selected"), plan.threads.len());
-            summary_metric(ui, tr(zh, "将导入", "Import"), import_count);
-            summary_metric(ui, tr(zh, "将跳过", "Skip"), skip_count);
-            summary_metric(ui, tr(zh, "冲突", "Conflicts"), plan.conflicts);
-        });
-        ui.add_space(12.0);
-        if !plan.dependency_thread_ids.is_empty() {
-            ui.label(tr(
-                zh,
-                "已自动包含分叉历史所需的父会话。下方列表包含这些依赖。",
-                "Required ancestor chats were included automatically and appear below.",
-            ));
-            ui.add_space(8.0);
-        }
-
-        let available = ui.available_rect_before_wrap();
-        let action_height = 62.0;
-        let gap = 10.0;
-        let list_height = (available.height() - action_height - gap).max(120.0);
-        let list_rect =
-            Rect::from_min_size(available.min, Vec2::new(available.width(), list_height));
-        let action_rect = Rect::from_min_size(
-            Pos2::new(available.min.x, list_rect.max.y + gap),
-            Vec2::new(available.width(), action_height),
-        );
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("import_preview_list")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(tr(
-                            zh,
-                            "导入到以下本机项目",
-                            "Import into these local projects",
-                        ))
-                        .size(15.0)
-                        .strong()
-                        .color(TEXT),
-                    );
-                    ui.add_space(10.0);
-                    let mut projects = BTreeMap::<&str, Vec<_>>::new();
-                    for thread in &plan.threads {
-                        projects
-                            .entry(thread.mapped_cwd.as_str())
-                            .or_default()
-                            .push(thread);
-                    }
-                    for (mapped_cwd, threads) in projects {
-                        egui::Frame::new()
-                            .fill(SURFACE)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .corner_radius(10.0)
-                            .show(ui, |ui| {
-                                egui::Frame::new()
-                                    .fill(Color32::from_rgb(241, 248, 246))
-                                    .corner_radius(10.0)
-                                    .inner_margin(Margin::symmetric(16, 12))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            line_icon(ui, LineIcon::Folder, 17.0, ACCENT);
-                                            optical_label(
-                                                ui,
-                                                RichText::new(tr(zh, "本机项目", "Local project"))
-                                                    .size(12.0)
-                                                    .color(MUTED),
-                                            );
-                                            optical_label(
-                                                ui,
-                                                RichText::new(mapped_cwd)
-                                                    .size(14.0)
-                                                    .strong()
-                                                    .color(TEXT),
-                                            );
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    badge(
-                                                        ui,
-                                                        &format!(
-                                                            "{} {}",
-                                                            threads.len(),
-                                                            tr(zh, "个会话", "sessions")
-                                                        ),
-                                                        true,
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    });
-                                ui.add_space(7.0);
-                                for thread in threads {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.add_space(18.0);
-                                        action_badge(ui, &thread.action, zh);
-                                        ui.label(
-                                            RichText::new(if thread.thread.title.is_empty() {
-                                                &thread.thread.id
-                                            } else {
-                                                &thread.thread.title
-                                            })
-                                            .size(13.0)
-                                            .color(TEXT),
-                                        );
-                                    });
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.add_space(76.0);
-                                        ui.label(
-                                            RichText::new(&thread.reason).size(12.0).color(MUTED),
-                                        );
-                                    });
-                                    ui.add_space(7.0);
-                                }
-                                ui.add_space(3.0);
-                            });
-                        ui.add_space(10.0);
-                    }
-                });
-        });
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(action_rect), |ui| {
-            sticky_action_bar(ui, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_action(
-                        ui,
-                        &format!(
-                            "{} ({})",
-                            tr(zh, "确认导入", "Confirm import"),
-                            plan.threads.len()
-                        ),
-                        !self.busy,
-                    )
-                    .clicked()
-                    {
-                        self.confirm_import = true;
-                    }
-                    if secondary_button(ui, None, tr(zh, "返回修改", "Back")).clicked() {
-                        self.step = ImportStep::Select;
-                        self.plan = None;
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        status_message(
-                            ui,
-                            LineIcon::Warning,
-                            MUTED,
-                            tr(
-                                zh,
-                                "导入前请关闭 Codex 应用和所有 Codex CLI 会话",
-                                "Quit Codex and all Codex CLI sessions before importing",
-                            ),
-                        );
-                    });
-                });
-            });
-        });
-        ui.allocate_rect(available, Sense::hover());
-    }
-
-    fn export_page(&mut self, ui: &mut egui::Ui) {
-        if self.export_scan_source.is_none() && !self.busy {
-            self.scan_export();
-        }
-        let zh = self.chinese();
-        page_title(
+        let count = |action| plan.threads.iter().filter(|t| t.action == action).count();
+        let total = plan.threads.len();
+        let new = count(MergeAction::Import);
+        let replace = count(MergeAction::ReplaceWithLonger);
+        let retained = count(MergeAction::KeepTargetLonger) + count(MergeAction::SkipIdentical);
+        metric_strip(
             ui,
-            tr(zh, "选择要导出的对话", "Select conversations to export"),
-            tr(
-                zh,
-                "读取本机活动和已归档的 Codex 对话，勾选后导出为可迁移的备份。",
-                "Browse active and archived local Codex conversations and export a selected backup.",
-            ),
+            [
+                (tr(zh, "对话总数", "Total chats"), total),
+                (tr(zh, "新增", "New"), new),
+                (tr(zh, "更新内容", "Updated"), replace),
+                (tr(zh, "保留本机内容", "Keep local"), retained),
+            ],
         );
-        card(ui, |ui| {
-            ui.add_enabled_ui(!self.busy, |ui| {
-                let previous_source = self.export_source.clone();
-                folder_row(
-                    ui,
-                    tr(zh, "本机 Codex 文件夹", "Local Codex folder"),
-                    &mut self.export_source,
-                    tr(zh, "选择来源", "Choose source"),
-                );
-                if self.export_source != previous_source {
-                    self.export_catalog = None;
-                    self.export_projects.clear();
-                    self.export_scan_source = Some(self.export_source.trim().to_owned());
-                }
-                if secondary_button(
-                    ui,
-                    None,
-                    tr(zh, "读取 / 刷新对话列表", "Load / refresh conversations"),
-                )
-                .clicked()
-                {
-                    self.scan_export();
-                }
-                ui.add_space(10.0);
-                folder_row(
-                    ui,
-                    tr(zh, "导出到父目录", "Export parent folder"),
-                    &mut self.export_parent,
-                    tr(zh, "选择位置", "Choose location"),
-                );
-            });
-            ui.label(RichText::new(tr(
-                zh,
-                "将创建：所选目录/Codex_backup/。执行导出前请关闭 Desktop 和 Codex CLI。",
-                "Creates: selected folder/Codex_backup/. Close Desktop and Codex CLI before exporting.",
-            )).small().color(MUTED));
-        });
-        let Some(catalog) = &self.export_catalog else {
-            ui.add_space(16.0);
-            if self.busy {
-                ui.spinner();
-                ui.label(tr(zh, "正在读取本机对话…", "Loading local conversations…"));
-            } else {
-                ui.label(tr(
-                    zh,
-                    "点击“读取 / 刷新对话列表”查看本机记录。",
-                    "Load the conversation list to choose records.",
-                ));
-            }
-            return;
-        };
-        if catalog.thread_count == 0 {
-            ui.label(tr(
-                zh,
-                "本机目录中没有找到对话记录。",
-                "No conversations were found in this folder.",
-            ));
-            return;
-        }
-        ui.add_space(12.0);
-        ui.add_enabled_ui(!self.busy, |ui| {
-            let state = projects_selection_state(&self.export_projects);
-            ui.horizontal(|ui| {
-                if selection_control(ui, state, tr(zh, "全部选择", "Select all")).clicked() {
-                    set_projects_selected(&mut self.export_projects, state != CheckState::All);
-                }
-                ui.label(format!(
-                    "{} {} · {}",
-                    catalog.thread_count,
-                    tr(zh, "个对话", "conversations"),
-                    tr(zh, "默认不选中任何记录", "Nothing is selected by default")
-                ));
-            });
-        });
-        let selected = selected_ids(&self.export_projects);
-        let selection = selective_export::plan(catalog, &selected);
-        match &selection {
-            Ok(plan) if !plan.dependency_thread_ids.is_empty() => {
-                ui.collapsing(
-                    format!(
-                        "{} {} {}",
-                        tr(zh, "将额外包含", "Also includes"),
-                        plan.dependency_thread_ids.len(),
-                        tr(zh, "条父对话的完整记录", "complete ancestor conversations")
-                    ),
-                    |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(100.0)
-                            .show(ui, |ui| {
-                                for session in catalog
-                                    .projects
-                                    .iter()
-                                    .flat_map(|project| &project.sessions)
-                                {
-                                    if plan.dependency_thread_ids.contains(&session.thread.id) {
-                                        ui.label(format!(
-                                            "{} ({})",
-                                            session.thread.title, session.thread.id
-                                        ));
-                                    }
-                                }
-                            });
-                    },
-                );
-            }
-            Err(error) => status_message(
+        if !plan.dependency_thread_ids.is_empty() {
+            status_message(
                 ui,
-                LineIcon::Warning,
-                WARNING,
-                &display_error(anyhow::anyhow!(error.to_string())),
-            ),
-            _ => {}
+                LineIcon::Shield,
+                ACCENT,
+                tr(
+                    zh,
+                    "已包含保持分叉历史所需的父对话。",
+                    "Required parent chats are included to preserve fork history.",
+                ),
+            );
         }
-        ui.add_space(8.0);
-        egui::ScrollArea::vertical()
-            .id_salt("export_conversation_list")
-            .max_height((ui.available_height() - 78.0).max(100.0))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_enabled_ui(!self.busy, |ui| {
-                    for project in &mut self.export_projects {
-                        session_selection_card(ui, project, zh);
-                        ui.add_space(8.0);
-                    }
-                });
-            });
+        ui.add_space(6.0);
+        list_area(ui, "preview_list", |ui| {
+            let mut groups = BTreeMap::<&str, Vec<_>>::new();
+            for thread in &plan.threads {
+                groups.entry(&thread.mapped_cwd).or_default().push(thread);
+            }
+            for (cwd, threads) in groups {
+                panel()
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            line_icon(ui, LineIcon::Folder, 18.0, ACCENT);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                badge(
+                                    ui,
+                                    &format!("{} {}", threads.len(), tr(zh, "条对话", "chats")),
+                                    true,
+                                );
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    let title = if threads.iter().all(|t| t.history_only) {
+                                        tr(zh, "仅恢复历史", "History only")
+                                    } else {
+                                        cwd
+                                    };
+                                    ui.add(egui::Label::new(heading(title, 14.0)).truncate())
+                                        .on_hover_text(cwd);
+                                });
+                            });
+                        });
+                        divider(ui);
+                        for thread in threads {
+                            ui.horizontal(|ui| {
+                                action_badge(ui, &thread.action, zh);
+                                if plan.dependency_thread_ids.contains(&thread.thread.id) {
+                                    badge(ui, tr(zh, "父对话", "Parent"), false);
+                                }
+                                let title = if thread.thread.title.is_empty() {
+                                    &thread.thread.id
+                                } else {
+                                    &thread.thread.title
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(title).size(13.5)).truncate(),
+                                )
+                                .on_hover_ui(|ui| {
+                                    ui.set_max_width(420.0);
+                                    ui.label(title);
+                                    ui.label(RichText::new(&thread.reason).color(MUTED).small());
+                                });
+                            });
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+        });
         sticky_action_bar(ui, |ui| {
-            // Selection changes made in the list take effect on the next frame,
-            // so compute the final button state from the current checkboxes.
-            let selected = selected_ids(&self.export_projects);
-            let current_plan =
-                selective_export::plan(self.export_catalog.as_ref().unwrap(), &selected);
-            let total = current_plan
-                .as_ref()
-                .map(|plan| plan.thread_ids.len())
-                .unwrap_or(0);
-            ui.label(format!(
-                "{} {} · {} {}",
-                selected.len(),
-                tr(zh, "个已选", "selected"),
-                total,
-                tr(zh, "个将导出（含父对话）", "to export including ancestors")
-            ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary_action(
                     ui,
-                    tr(zh, "导出所选对话", "Export selected conversations"),
-                    !selected.is_empty()
-                        && current_plan.is_ok()
-                        && !self.busy
-                        && !self.export_parent.trim().is_empty(),
+                    tr(zh, "确认导入", "Confirm import"),
+                    !self.busy && total > 0,
                 )
                 .clicked()
                 {
-                    self.export();
+                    self.confirm_import = true;
                 }
+                if secondary_button(ui, None, tr(zh, "返回修改", "Back")).clicked() {
+                    self.step = ImportStep::Select;
+                    self.plan = None;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    status_message(
+                        ui,
+                        LineIcon::Warning,
+                        WARNING,
+                        tr(
+                            zh,
+                            "导入前请关闭 Desktop 和所有 Codex CLI 会话",
+                            "Close Desktop and all Codex CLI sessions first.",
+                        ),
+                    );
+                });
             });
         });
+    }
+
+    fn export_page(&mut self, ui: &mut egui::Ui) {
+        if !self.export_visited && !self.busy {
+            self.scan_export();
+        }
+        let zh = self.chinese();
+        title_row(
+            ui,
+            tr(zh, "导出对话", "Export chats"),
+            tr(
+                zh,
+                "在保存位置创建 Codex_backup 文件夹。导出前请关闭 Desktop 和 Codex CLI。",
+                "Creates a Codex_backup folder. Close Desktop and Codex CLI before exporting.",
+            ),
+            |ui| {
+                if icon_text_button(ui, LineIcon::Refresh, tr(zh, "刷新列表", "Refresh"))
+                    .on_hover_text(tr(zh, "重新读取并清空选择", "Reload and clear selection"))
+                    .clicked()
+                {
+                    self.scan_export();
+                }
+            },
+        );
+        card(ui, |ui| {
+            if directory_row(
+                ui,
+                tr(zh, "对话来源", "Source"),
+                &mut self.export_source,
+                tr(zh, "选择本机 Codex 目录", "Choose a Codex folder"),
+                zh,
+            ) {
+                self.export_catalog = None;
+                self.export_projects.clear();
+                self.error = None;
+                self.status.clear();
+            }
+            ui.add_space(3.0);
+            directory_row(
+                ui,
+                tr(zh, "保存位置", "Save to"),
+                &mut self.export_parent,
+                tr(
+                    zh,
+                    "选择备份的父目录",
+                    "Choose a parent folder for the backup",
+                ),
+                zh,
+            );
+        });
+        ui.add_space(10.0);
+        let Some(catalog) = &self.export_catalog else {
+            if self.busy {
+                blank_state(
+                    ui,
+                    LineIcon::Refresh,
+                    tr(zh, "正在读取对话…", "Loading chats…"),
+                );
+            } else {
+                blank_state(
+                    ui,
+                    LineIcon::Folder,
+                    tr(
+                        zh,
+                        "请刷新列表，读取此目录中的对话",
+                        "Refresh to load chats from this folder",
+                    ),
+                );
+                ui.vertical_centered(|ui| {
+                    if primary_action(
+                        ui,
+                        tr(zh, "读取对话", "Load chats"),
+                        !self.export_source.trim().is_empty(),
+                    )
+                    .clicked()
+                    {
+                        self.scan_export();
+                    }
+                });
+            }
+            return;
+        };
+        let hidden = session_list(
+            ui,
+            &mut self.export_projects,
+            &mut self.export_filter,
+            Page::Export,
+            zh,
+        );
+        let selected = selected_ids(&self.export_projects);
+        let plan = selective_export::plan(catalog, &selected);
+        let total = plan.as_ref().map(|p| p.thread_ids.len()).unwrap_or(0);
+        let enabled = !selected.is_empty()
+            && plan.is_ok()
+            && !self.busy
+            && !self.export_parent.trim().is_empty();
+        let label = if zh {
+            format!("导出对话 ({total})")
+        } else {
+            format!("Export chats ({total})")
+        };
+        let mut export = false;
+        sticky_action_bar(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                export = primary_action(ui, &label, enabled).clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    selection_summary(ui, &mut self.export_projects, hidden, zh);
+                    match &plan {
+                        Ok(plan) if !plan.dependency_thread_ids.is_empty() => {
+                            sessions::ancestor_menu(ui, catalog, &plan.dependency_thread_ids, zh);
+                        }
+                        Err(error) => {
+                            truncated(ui, &display_error(error), 12.5, DANGER);
+                        }
+                        _ => {}
+                    }
+                });
+            });
+        });
+        if export {
+            self.export();
+        }
+    }
+
+    fn local_directory(&mut self, ui: &mut egui::Ui) {
+        let zh = self.chinese();
+        if directory_row(
+            ui,
+            tr(zh, "本机目录", "Codex home"),
+            &mut self.target_folder,
+            tr(zh, "默认使用本机 .codex 目录", "Default .codex folder"),
+            zh,
+        ) {
+            self.target_changed();
+        }
+    }
+
+    // A different local home cannot reuse a previous preview, report or rollback ID.
+    fn target_changed(&mut self) {
+        self.plan = None;
+        if self.step == ImportStep::Preview {
+            self.step = ImportStep::Select;
+        }
+        self.repair_projects.clear();
+        self.html_projects.clear();
+        self.html_loaded = false;
+        self.repair_loaded = false;
+        self.diagnostic = None;
+        self.selected_transaction = None;
+        self.selected_transactions.clear();
+        self.transactions.clear();
+        self.transactions_loaded = false;
+        self.error = None;
+        self.status.clear();
+        self.success = None;
     }
 
     fn repair_page(&mut self, ui: &mut egui::Ui) {
         let zh = self.chinese();
-        page_title(
+        title_row(
             ui,
-            tr(zh, "修复现有会话路径", "Repair existing session paths"),
+            tr(zh, "路径修复", "Repair paths"),
             tr(
                 zh,
-                "用于直接复制或同步 .codex 后，将旧设备项目路径重新绑定到本机目录。",
-                "Rebind project paths after copying or syncing a .codex folder between devices.",
+                "项目移动或更换设备后，重新绑定对话使用的本机目录。",
+                "Reconnect chats to local folders after moving a project or switching devices.",
             ),
+            |ui| {
+                if self.repair_loaded
+                    && icon_text_button(ui, LineIcon::Refresh, tr(zh, "刷新列表", "Refresh"))
+                        .clicked()
+                {
+                    self.scan_repair();
+                }
+            },
         );
-        card(ui, |ui| {
-            folder_row(
+        card(ui, |ui| self.local_directory(ui));
+        ui.add_space(10.0);
+        if !self.repair_loaded {
+            blank_state(
                 ui,
-                tr(zh, "本机 Codex 文件夹", "Local Codex folder"),
-                &mut self.target_folder,
-                tr(zh, "选择目录", "Choose folder"),
+                LineIcon::Repair,
+                tr(
+                    zh,
+                    "读取本机项目，查找已失效的目录",
+                    "Check local projects for missing folders",
+                ),
             );
-            ui.add_space(12.0);
-            if primary_action(
-                ui,
-                tr(zh, "读取现有会话", "Load existing sessions"),
-                !self.busy,
-            )
-            .clicked()
-            {
-                self.scan_repair();
-            }
-        });
-        if self.repair_projects.is_empty() {
+            ui.vertical_centered(|ui| {
+                if primary_action(ui, tr(zh, "读取项目", "Load projects"), !self.busy).clicked()
+                {
+                    self.scan_repair();
+                }
+            });
             return;
         }
-        ui.add_space(12.0);
+        if parent_mapping(
+            ui,
+            &mut self.repair_parent_source,
+            &mut self.repair_parent_target,
+            zh,
+        ) {
+            self.apply_parent_mapping();
+        }
         ui.horizontal(|ui| {
-            let mut show_all = self.show_all_repair_projects;
-            if bool_control(ui, &mut show_all, tr(zh, "全部项目", "All projects")).changed() {
-                self.show_all_repair_projects = show_all;
-            }
-            ui.label(
-                RichText::new(if self.show_all_repair_projects {
-                    tr(zh, "正在显示全部项目", "Showing all projects")
-                } else {
+            bool_control(
+                ui,
+                &mut self.show_all_repair_projects,
+                tr(zh, "显示全部项目", "Show all projects"),
+            );
+            if !self.show_all_repair_projects {
+                truncated(
+                    ui,
                     tr(
                         zh,
-                        "仅显示旧路径在本机不存在的项目",
-                        "Showing only projects whose old path is missing",
-                    )
-                })
-                .size(12.0)
-                .color(MUTED),
-            );
+                        "当前仅显示原目录不存在的项目",
+                        "Only projects with missing folders are shown",
+                    ),
+                    12.0,
+                    MUTED,
+                );
+            }
         });
-        ui.add_space(8.0);
-        card(ui, |ui| {
-            ui.label(
-                RichText::new(tr(zh, "父目录批量映射", "Parent-folder mapping"))
-                    .size(15.0)
-                    .strong()
-                    .color(TEXT),
-            );
-            ui.label(
-                RichText::new(tr(
-                    zh,
-                    "例如将 /Volumes/Data/Project 下的全部项目自动匹配到 ~/Documents/Project。",
-                    "Example: map every project under /Volumes/Data/Project to ~/Documents/Project.",
-                ))
-                .size(12.0)
-                .color(MUTED),
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(tr(zh, "旧父目录", "Old parent"));
-                ui.text_edit_singleline(&mut self.parent_source);
-                ui.label(tr(zh, "新父目录", "New parent"));
-                ui.text_edit_singleline(&mut self.parent_target);
-                if icon_text_button(
-                    ui,
-                    LineIcon::Folder,
-                    tr(zh, "选择新父目录", "Choose new parent"),
-                )
-                .clicked()
-                {
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        self.parent_target = path.to_string_lossy().into_owned();
-                    }
-                }
-                if secondary_button(ui, None, tr(zh, "自动匹配", "Auto match")).clicked() {
-                    self.apply_parent_mapping();
-                }
-            });
-        });
-        ui.add_space(12.0);
-        let show_all = self.show_all_repair_projects;
-        egui::ScrollArea::vertical()
-            .max_height((ui.available_height() - 74.0).max(180.0))
-            .show(ui, |ui| {
-                let mut visible = 0;
-                for project in self
-                    .repair_projects
-                    .iter_mut()
-                    .filter(|project| show_all || project_has_path_problem(project))
-                {
+        ui.add_space(4.0);
+        let mut hidden = 0;
+        list_area(ui, "repair_list", |ui| {
+            let mut visible = 0;
+            for project in &mut self.repair_projects {
+                if self.show_all_repair_projects || project_has_path_problem(project) {
                     visible += 1;
                     repair_project_row(ui, project, zh);
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
+                } else {
+                    hidden += project.selected_count();
                 }
-                if visible == 0 {
-                    ui.label(
-                        RichText::new(tr(
-                            zh,
-                            "没有发现路径有问题的项目。",
-                            "No projects with path problems were found.",
-                        ))
-                        .color(MUTED),
-                    );
-                }
-            });
+            }
+            if visible == 0 {
+                blank_state(
+                    ui,
+                    LineIcon::Check,
+                    tr(
+                        zh,
+                        "未发现失效的项目目录",
+                        "No missing project folders found",
+                    ),
+                );
+            }
+        });
+        let selected: usize = self
+            .repair_projects
+            .iter()
+            .map(UiProject::selected_count)
+            .sum();
+        let pending = self
+            .repair_projects
+            .iter()
+            .filter(|project| !project.is_ready())
+            .count();
         sticky_action_bar(ui, |ui| {
-            let selected = selected_ids(&self.repair_projects).len();
-            let pending = self
-                .repair_projects
-                .iter()
-                .filter(|project| project.selected_count() > 0 && !project.is_ready())
-                .count();
-            ui.label(format!(
-                "{} {} · {} {}",
-                selected,
-                tr(zh, "个会话", "sessions"),
-                pending,
-                tr(zh, "个路径待处理", "paths pending")
-            ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if primary_action(
                     ui,
-                    tr(zh, "应用路径修复", "Apply path repair"),
+                    tr(zh, "应用路径修复", "Apply repairs"),
                     selected > 0 && pending == 0 && !self.busy,
                 )
                 .clicked()
                 {
                     self.confirm_rebind = true;
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    selection_summary(ui, &mut self.repair_projects, hidden, zh);
+                    if pending > 0 {
+                        let hint = if zh {
+                            format!("{pending} 个目录待指定")
+                        } else {
+                            format!("{pending} pending")
+                        };
+                        truncated(ui, &hint, 12.5, WARNING);
+                    }
+                });
             });
         });
     }
 
     fn html_page(&mut self, ui: &mut egui::Ui) {
         let zh = self.chinese();
-        page_title(
-            ui,
-            tr(zh, "导出会话为 HTML", "Export sessions as HTML"),
-            tr(
-                zh,
-                "每个会话会导出到对应项目下的 Codex_sessions 文件夹。",
-                "Each session is exported to a Codex_sessions folder inside its project.",
-            ),
+        let subtitle = tr(
+            zh,
+            "生成可离线阅读的网页。默认保存到各项目的 Codex_sessions 文件夹。",
+            "Save readable pages to each project's Codex_sessions folder or a custom location.",
         );
-        card(ui, |ui| {
-            folder_row(
-                ui,
-                tr(zh, "本机 Codex 文件夹", "Local Codex folder"),
-                &mut self.target_folder,
-                tr(zh, "选择目录", "Choose folder"),
-            );
-            ui.add_space(12.0);
-            if primary_action(
-                ui,
-                tr(zh, "读取本机会话", "Load local sessions"),
-                !self.busy,
-            )
-            .clicked()
+        title_row(ui, tr(zh, "导出 HTML", "Export HTML"), subtitle, |ui| {
+            if self.html_loaded
+                && icon_text_button(ui, LineIcon::Refresh, tr(zh, "刷新列表", "Refresh")).clicked()
             {
                 self.scan_html();
             }
-            ui.add_space(14.0);
-            folder_row(
+        });
+        card(ui, |ui| {
+            self.local_directory(ui);
+            ui.add_space(3.0);
+            directory_row(
                 ui,
+                tr(zh, "保存位置", "Save to"),
+                &mut self.html_export_folder,
                 tr(
                     zh,
-                    "自定义导出位置（留空则导出到各项目/Codex_sessions）",
-                    "Custom export folder (leave empty for each project/Codex_sessions)",
+                    "默认使用各项目的 Codex_sessions 目录",
+                    "Use each project's Codex_sessions folder",
                 ),
-                &mut self.html_export_folder,
-                tr(zh, "选择导出位置", "Choose export folder"),
+                zh,
             );
             if !self.html_export_folder.is_empty()
-                && secondary_button(ui, None, tr(zh, "恢复默认位置", "Use default folders"))
-                    .clicked()
+                && link_button(ui, None, tr(zh, "恢复默认位置", "Reset output folder")).clicked()
             {
                 self.html_export_folder.clear();
             }
         });
-        if self.html_projects.is_empty() {
+        ui.add_space(10.0);
+        if !self.html_loaded {
+            blank_state(
+                ui,
+                LineIcon::Html,
+                tr(
+                    zh,
+                    "读取本机对话后，选择要保存为网页的内容",
+                    "Load your chats and choose which to save as HTML",
+                ),
+            );
+            ui.vertical_centered(|ui| {
+                if primary_action(ui, tr(zh, "读取对话", "Load chats"), !self.busy).clicked() {
+                    self.scan_html();
+                }
+            });
             return;
         }
-        ui.add_space(12.0);
-        let all_state = projects_selection_state(&self.html_projects);
-        ui.horizontal(|ui| {
-            if selection_control(ui, all_state, tr(zh, "全部选择", "Select all")).clicked() {
-                set_projects_selected(&mut self.html_projects, all_state != CheckState::All);
-            }
-            ui.label(
-                RichText::new(tr(
-                    zh,
-                    "默认不选择任何会话",
-                    "No sessions are selected by default",
-                ))
-                .size(12.0)
-                .color(MUTED),
-            );
-        });
-        ui.add_space(8.0);
-
-        let available = ui.available_rect_before_wrap();
-        let action_height = 62.0;
-        let gap = 10.0;
-        let list_height = (available.height() - action_height - gap).max(120.0);
-        let list_rect =
-            Rect::from_min_size(available.min, Vec2::new(available.width(), list_height));
-        let action_rect = Rect::from_min_size(
-            Pos2::new(available.min.x, list_rect.max.y + gap),
-            Vec2::new(available.width(), action_height),
+        let hidden = session_list(
+            ui,
+            &mut self.html_projects,
+            &mut self.html_filter,
+            Page::Html,
+            zh,
         );
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(list_rect), |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("html_session_list")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    for project in &mut self.html_projects {
-                        session_selection_card(ui, project, zh);
-                        ui.add_space(8.0);
-                    }
-                });
-        });
-        ui.scope_builder(egui::UiBuilder::new().max_rect(action_rect), |ui| {
-            sticky_action_bar(ui, |ui| {
-                let selected = selected_ids(&self.html_projects).len();
-                if selection_control(
+        sticky_action_bar(ui, |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let selected: usize = self
+                    .html_projects
+                    .iter()
+                    .map(UiProject::selected_count)
+                    .sum();
+                if primary_action(
                     ui,
-                    projects_selection_state(&self.html_projects),
-                    tr(zh, "全部选择", "Select all"),
+                    tr(zh, "导出 HTML", "Export HTML"),
+                    selected > 0 && !self.busy,
                 )
                 .clicked()
                 {
-                    let select = projects_selection_state(&self.html_projects) != CheckState::All;
-                    set_projects_selected(&mut self.html_projects, select);
+                    self.export_selected_html();
                 }
-                ui.separator();
-                ui.label(format!(
-                    "{} {}",
-                    selected,
-                    tr(zh, "个会话已选择", "sessions selected")
-                ));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primary_action(
-                        ui,
-                        tr(zh, "导出 HTML", "Export HTML"),
-                        selected > 0 && !self.busy,
-                    )
-                    .clicked()
-                    {
-                        self.export_selected_html();
-                    }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    selection_summary(ui, &mut self.html_projects, hidden, zh);
                 });
             });
         });
-        ui.allocate_rect(available, Sense::hover());
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
@@ -2178,101 +1699,130 @@ impl MigrationApp {
             tr(zh, "设置", "Settings"),
             tr(
                 zh,
-                "界面语言默认跟随电脑系统，也可以手动切换。",
-                "The interface follows the system language by default and can be overridden.",
+                "管理界面语言，查看程序版本和许可信息。",
+                "Choose the display language and review version and license information.",
             ),
         );
         card(ui, |ui| {
-            ui.label(
-                RichText::new(tr(zh, "界面语言", "Interface language"))
-                    .size(15.0)
-                    .strong(),
-            );
-            ui.add_space(10.0);
-            let mut changed = false;
-            changed |= ui
-                .radio_value(
-                    &mut self.settings.language,
-                    LanguagePreference::System,
-                    tr(zh, "跟随系统", "Follow system"),
-                )
-                .changed();
-            changed |= ui
-                .radio_value(
-                    &mut self.settings.language,
-                    LanguagePreference::Chinese,
-                    "简体中文",
-                )
-                .changed();
-            changed |= ui
-                .radio_value(
-                    &mut self.settings.language,
-                    LanguagePreference::English,
-                    "English",
-                )
-                .changed();
-            if changed {
+            ui.label(heading(tr(zh, "界面语言", "Interface language"), 16.0));
+            ui.add_space(6.0);
+            let previous = self.settings.language;
+            ui.horizontal(|ui| {
+                for (language, label) in [
+                    (
+                        LanguagePreference::System,
+                        tr(zh, "跟随系统", "System default"),
+                    ),
+                    (LanguagePreference::Chinese, "简体中文"),
+                    (LanguagePreference::English, "English"),
+                ] {
+                    let active = self.settings.language == language;
+                    let (rect, r) = ui.allocate_exact_size(Vec2::new(150.0, 38.0), Sense::click());
+                    ui.painter().rect(
+                        rect,
+                        8.0,
+                        if active || r.hovered() { TINT } else { SURFACE },
+                        Stroke::new(1.0_f32, if active { ACCENT } else { BORDER }),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        rect.center() + Vec2::new(0.0, OPTICAL_TEXT_OFFSET_Y),
+                        Align2::CENTER_CENTER,
+                        label,
+                        if active {
+                            bold(13.5)
+                        } else {
+                            FontId::proportional(13.5)
+                        },
+                        if active { ACCENT_DARK } else { TEXT },
+                    );
+                    focus_ring(ui, &r);
+                    if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.settings.language = language;
+                    }
+                }
+            });
+            if previous != self.settings.language {
                 if let Err(error) = self.settings.save() {
-                    self.error = Some(error.to_string());
+                    self.settings.language = previous;
+                    self.fail(display_error(error));
                 } else {
+                    self.error = None;
                     self.status = tr(
                         self.chinese(),
-                        "语言设置已保存",
+                        "已保存语言偏好",
                         "Language preference saved",
                     )
-                    .to_owned();
+                    .into();
                 }
             }
         });
-        #[cfg(feature = "standalone")]
-        {
-            ui.add_space(14.0);
-            card(ui, |ui| {
-                ui.strong(tr(zh, "关于独立运行版", "About the standalone edition"));
-                ui.label(concat!("Codex Migrate ", env!("CARGO_PKG_VERSION")));
-                ui.label(tr(
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                line_icon(ui, LineIcon::Brand, 34.0, ACCENT);
+                ui.label(heading("Codex Migrate", 17.0));
+                badge(ui, concat!("v", env!("CARGO_PKG_VERSION")), true);
+                #[cfg(feature = "standalone")]
+                badge(ui, tr(zh, "Windows 独立版", "Windows standalone"), false);
+            });
+            ui.add_space(8.0);
+            ui.label(tr(
+                zh,
+                "迁移本地 Codex 对话，导入时需安装兼容的 Desktop 或 Codex CLI。",
+                "Install a compatible Desktop or Codex CLI runtime to import local Codex chats.",
+            ));
+            #[cfg(feature = "standalone")]
+            ui.label(
+                RichText::new(tr(
                     zh,
-                    "Windows x64 单文件程序，无需额外安装 VC++ 运行库。",
-                    "A single Windows x64 executable with no extra VC++ runtime installation.",
-                ));
-                ui.label(tr(
-                    zh,
-                    "迁移新版记录时仍需本机安装匹配的 Desktop / Codex 运行时。",
-                    "Migrating current histories still requires a compatible local Desktop / Codex runtime.",
-                ));
+                    "Windows x64 单文件版，无需额外安装 VC++ 运行库。",
+                    "Single Windows x64 executable. No additional VC++ runtime required.",
+                ))
+                .color(MUTED)
+                .size(13.0),
+            );
+            ui.add_space(6.0);
+            divider(ui);
+            ui.horizontal(|ui| {
+                ui.label(tr(zh, "项目主页", "Project"));
+                ui.hyperlink_to(
+                    "QShuiOwO/codex-migrate-current",
+                    "https://github.com/QShuiOwO/codex-migrate-current",
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(tr(zh, "上游项目", "Upstream"));
                 ui.hyperlink_to(
                     "ChenglongLi777/codex-migrate (MIT)",
                     "https://github.com/ChenglongLi777/codex-migrate",
                 );
-                ui.collapsing(tr(zh, "项目许可证", "Project license"), |ui| {
-                    ui.label(include_str!("../../LICENSE"));
-                });
-                if ui
-                    .button(tr(
-                        zh,
-                        "保存完整许可说明…",
-                        "Save complete license notices…",
-                    ))
-                    .clicked()
+            });
+            ui.collapsing(tr(zh, "项目许可证", "Project license"), |ui| {
+                ui.label(include_str!("../../LICENSE"));
+            });
+            #[cfg(feature = "standalone")]
+            if secondary_button(
+                ui,
+                Some(LineIcon::Export),
+                tr(zh, "保存完整许可说明", "Save license notices"),
+            )
+            .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("Codex-Migrate-Licenses.txt")
+                    .save_file()
                 {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("Codex-Migrate-Licenses.txt")
-                        .save_file()
-                    {
-                        match std::fs::write(&path, STANDALONE_NOTICES) {
-                            Ok(()) => {
-                                self.status = format!(
-                                    "{}: {}",
-                                    tr(zh, "许可说明已保存", "License notices saved"),
-                                    path.display()
-                                );
-                            }
-                            Err(error) => self.error = Some(error.to_string()),
+                    match std::fs::write(&path, STANDALONE_NOTICES) {
+                        Ok(()) => {
+                            self.status =
+                                format!("{} {}", tr(zh, "已保存到", "Saved to"), path.display())
                         }
+                        Err(error) => self.fail(display_error(error)),
                     }
                 }
-            });
-        }
+            }
+        });
     }
 
     fn recovery_page(&mut self, ui: &mut egui::Ui) {
@@ -2282,25 +1832,16 @@ impl MigrationApp {
             tr(zh, "诊断与回滚", "Diagnostics and rollback"),
             tr(
                 zh,
-                "验证本机 Codex 会话索引，或恢复一次导入前的安全快照。",
-                "Verify local session indexes or restore a pre-import snapshot.",
+                "检查本机对话索引，或从备份恢复到导入前的状态。",
+                "Check local chat indexes or restore a pre-import snapshot.",
             ),
         );
         card(ui, |ui| {
-            folder_row(
-                ui,
-                tr(zh, "本机 Codex 文件夹", "Local Codex folder"),
-                &mut self.target_folder,
-                tr(zh, "选择目录", "Choose folder"),
-            );
-            ui.add_space(12.0);
+            self.local_directory(ui);
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if secondary_button(
-                    ui,
-                    Some(LineIcon::Recovery),
-                    tr(zh, "快速诊断", "Quick diagnostics"),
-                )
-                .clicked()
+                if icon_text_button(ui, LineIcon::Recovery, tr(zh, "快速诊断", "Quick check"))
+                    .clicked()
                 {
                     self.diagnose(false);
                 }
@@ -2308,123 +1849,125 @@ impl MigrationApp {
                 {
                     self.diagnose(true);
                 }
-                if secondary_button(
-                    ui,
-                    Some(LineIcon::Recovery),
-                    tr(zh, "刷新回滚事务", "Refresh transactions"),
-                )
-                .clicked()
-                {
-                    self.refresh_transactions();
-                }
             });
         });
         if let Some(report) = &self.diagnostic {
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                summary_metric(ui, tr(zh, "活动会话", "Active"), report.active_rollouts);
-                summary_metric(ui, tr(zh, "归档会话", "Archived"), report.archived_rollouts);
-                summary_metric(
-                    ui,
-                    tr(zh, "数据库会话", "Database"),
-                    report.database_threads,
+            ui.add_space(10.0);
+            metric_strip(
+                ui,
+                [
+                    (tr(zh, "活动对话", "Active"), report.active_rollouts),
+                    (tr(zh, "已归档", "Archived"), report.archived_rollouts),
+                    (tr(zh, "数据库记录", "Database"), report.database_threads),
+                    (tr(zh, "问题", "Issues"), report.issues.len()),
+                ],
+            );
+            if !report.issues.is_empty() {
+                ui.collapsing(
+                    RichText::new(tr(zh, "查看诊断问题", "Review issues")).color(WARNING),
+                    |ui| {
+                        for issue in &report.issues {
+                            status_message(ui, LineIcon::Warning, WARNING, issue);
+                        }
+                    },
                 );
-                summary_metric(ui, tr(zh, "问题", "Issues"), report.issues.len());
-            });
+            }
         }
-        ui.add_space(14.0);
+        ui.add_space(10.0);
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong(tr(zh, "导入事务", "Import transactions"));
+                ui.label(heading(tr(zh, "回滚备份", "Rollback backups"), 16.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let state = transaction_selection_state(
-                        &self.transactions,
-                        &self.selected_transactions,
-                    );
-                    if selection_control(ui, state, tr(zh, "全选", "Select all")).clicked() {
-                        if state == CheckState::All {
-                            self.selected_transactions.clear();
-                        } else {
-                            self.selected_transactions = self
-                                .transactions
-                                .iter()
-                                .map(|transaction| transaction.id.clone())
-                                .collect();
-                        }
+                    if link_button(ui, Some(LineIcon::Refresh), tr(zh, "刷新备份", "Refresh"))
+                        .clicked()
+                    {
+                        self.refresh_transactions();
                     }
                 });
             });
-            ui.add_space(8.0);
+            divider(ui);
+            if self.transactions.is_empty() {
+                ui.add_space(12.0);
+                let hint = if self.transactions_loaded {
+                    tr(zh, "暂无回滚备份", "No rollback backups found")
+                } else {
+                    tr(
+                        zh,
+                        "点击刷新，查看此目录中的备份",
+                        "Refresh to check for backups in this folder",
+                    )
+                };
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(hint).color(MUTED));
+                });
+                ui.add_space(12.0);
+                return;
+            }
             for transaction in &self.transactions {
-                let selected = self.selected_transaction.as_deref() == Some(&transaction.id);
-                let mut checked = self.selected_transactions.contains(&transaction.id);
-                let label = format!(
-                    "{}  ·  {}  ·  {}",
-                    transaction.created_at,
-                    short_id(&transaction.id),
-                    Path::new(&transaction.source_codex_home)
-                        .file_name()
-                        .and_then(|value| value.to_str())
-                        .unwrap_or(&transaction.source_codex_home)
-                );
                 ui.horizontal(|ui| {
-                    if bool_control(ui, &mut checked, "").changed() {
+                    let mut checked = self.selected_transactions.contains(&transaction.id);
+                    if bool_control(ui, &mut checked, "")
+                        .on_hover_text(tr(zh, "选择要删除的备份", "Select for deletion"))
+                        .changed()
+                    {
                         if checked {
                             self.selected_transactions.insert(transaction.id.clone());
                         } else {
                             self.selected_transactions.remove(&transaction.id);
                         }
                     }
-                    if ui.selectable_label(selected, label).clicked() {
-                        self.selected_transaction = Some(transaction.id.clone());
-                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if secondary_button(ui, None, tr(zh, "回滚", "Rollback")).clicked() {
+                            self.selected_transaction = Some(transaction.id.clone());
+                            self.confirm_rollback = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let when =
+                                chrono::DateTime::parse_from_rfc3339(&transaction.created_at)
+                                    .map(|t| {
+                                        t.with_timezone(&chrono::Local)
+                                            .format("%Y-%m-%d %H:%M:%S")
+                                            .to_string()
+                                    })
+                                    .unwrap_or_else(|_| transaction.created_at.clone());
+                            ui.label(RichText::new(when).size(13.0))
+                                .on_hover_text(&transaction.id);
+                            if !transaction.completed {
+                                badge(ui, tr(zh, "未完成", "Incomplete"), false);
+                            }
+                            truncated(ui, &transaction.source_codex_home, 13.0, MUTED);
+                        });
+                    });
                 });
             }
-            if self.transactions.is_empty() {
-                ui.label(
-                    RichText::new(tr(zh, "暂无迁移事务", "No migration transactions")).color(MUTED),
-                );
-            }
-            ui.add_space(12.0);
+            divider(ui);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} {} {}",
-                        tr(zh, "已选择", "Selected"),
-                        self.selected_transactions.len(),
-                        tr(zh, "个备份", "backups")
-                    ))
-                    .size(12.0)
-                    .color(MUTED),
-                );
+                let state =
+                    transaction_selection_state(&self.transactions, &self.selected_transactions);
+                if selection_control(ui, state, tr(zh, "全选", "Select all")).clicked() {
+                    if state == CheckState::All {
+                        self.selected_transactions.clear();
+                    } else {
+                        self.selected_transactions =
+                            self.transactions.iter().map(|t| t.id.clone()).collect();
+                    }
+                }
+                let count = self.selected_transactions.len();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let title = if zh {
+                        format!("删除所选备份 ({count})")
+                    } else {
+                        format!("Delete backups ({count})")
+                    };
                     if ui
                         .add_enabled(
-                            !self.selected_transactions.is_empty() && !self.busy,
-                            egui::Button::new(
-                                RichText::new(tr(zh, "删除所选备份", "Delete selected backups"))
-                                    .color(DANGER),
-                            ),
+                            count > 0 && !self.busy,
+                            egui::Button::new(RichText::new(title).color(DANGER))
+                                .min_size(Vec2::new(136.0, 34.0)),
                         )
                         .clicked()
                     {
                         self.confirm_delete_transactions = true;
-                    }
-                    if ui
-                        .add_enabled(
-                            self.selected_transaction.is_some() && !self.busy,
-                            egui::Button::new(
-                                RichText::new(tr(
-                                    zh,
-                                    "回滚当前事务",
-                                    "Rollback current transaction",
-                                ))
-                                .color(DANGER),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        self.confirm_rollback = true;
                     }
                 });
             });
@@ -2463,15 +2006,17 @@ impl MigrationApp {
 
         let mut rollback_confirmed = false;
         if self.confirm_rollback {
+            let id = self.selected_transaction.as_deref().unwrap_or_default();
+            let message = if zh {
+                format!("即将恢复到导入前的状态。请核对备份编号 {id}")
+            } else {
+                format!("Restore the state before this import? Check the backup ID {id}")
+            };
             confirmation(
                 context,
                 ConfirmationSpec {
                     title: tr(zh, "确认回滚", "Confirm rollback"),
-                    message: tr(
-                        zh,
-                        "该操作会撤销所选迁移事务，并恢复到导入开始前的状态。",
-                        "This restores the state from before the selected import transaction.",
-                    ),
+                    message: &message,
                     details: &[
                         tr(
                             zh,
@@ -2560,16 +2105,16 @@ impl MigrationApp {
             self.rebind();
         }
 
-        if let Some(summary) = self.import_completion.clone() {
+        if let Some(summary) = self.import_completion.as_ref() {
             let mut close = false;
-            import_success_modal(context, &summary, &mut close, zh);
+            import_success_modal(context, summary, &mut close, zh, self.import_target);
             if close {
                 self.import_completion = None;
             }
         }
-        if let Some(notice) = self.completion_notice.clone() {
+        if let Some(notice) = self.completion_notice.as_ref() {
             let mut close = false;
-            completion_notice_modal(context, &notice, &mut close, zh);
+            completion_notice_modal(context, notice, &mut close, zh);
             if close {
                 self.completion_notice = None;
             }
@@ -2590,36 +2135,50 @@ impl MigrationApp {
 
 impl eframe::App for MigrationApp {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(context);
+    }
+}
+
+impl MigrationApp {
+    fn draw(&mut self, context: &egui::Context) {
         self.poll_tasks(context);
         self.sidebar(context);
-        self.top_status(context);
-        self.log_drawer(context);
+        self.status_bar(context);
+        let screen = context.screen_rect();
+        let margin = if screen.width() < 1020.0 { 18 } else { 32 };
+        let top = if screen.height() < 700.0 { 14 } else { 26 };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(BACKGROUND)
-                    .inner_margin(Margin::symmetric(28, 22)),
+                    .inner_margin(Margin::symmetric(margin, top)),
             )
             .show(context, |ui| {
-                let content_width = ui.available_width().min(1100.0);
-                let content_size = Vec2::new(content_width, ui.available_height());
-                let fixed_layout = (self.page == Page::Import
-                    && matches!(self.step, ImportStep::Select | ImportStep::Preview))
-                    || matches!(self.page, Page::Export | Page::Repair | Page::Html);
-                if fixed_layout {
-                    ui.allocate_ui_with_layout(content_size, Layout::top_down(Align::Min), |ui| {
+                let width = ui.available_width().min(1040.0);
+                let rect = Rect::from_center_size(
+                    ui.max_rect().center(),
+                    Vec2::new(width, ui.available_height()),
+                );
+                let fixed = (self.page == Page::Import && self.step != ImportStep::Choose)
+                    || matches!(self.page, Page::Export | Page::Html | Page::Repair);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    if self.busy {
+                        ui.disable();
+                    }
+                    if fixed {
                         self.current_page(ui);
-                    });
-                } else {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.set_width(content_width);
-                            self.current_page(ui);
-                            ui.add_space(20.0);
-                        });
-                }
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt(("page", self.page as u8))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(width);
+                                self.current_page(ui);
+                            });
+                    }
+                });
             });
+        self.log_drawer(context);
         self.confirmation_windows(context);
     }
 }
@@ -2817,119 +2376,48 @@ fn project_has_path_problem(project: &UiProject) -> bool {
 }
 
 fn repair_project_row(ui: &mut egui::Ui, project: &mut UiProject, zh: bool) {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(9.0)
-        .inner_margin(Margin::symmetric(14, 11))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if selection_control(ui, project.state(), "").clicked() {
-                    project.set_selected(project.state() != CheckState::All);
-                }
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(&project.original_cwd)
-                            .size(14.0)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(if project.target_path.is_empty() {
-                            tr(zh, "尚未匹配本机目录", "No local folder matched")
-                        } else {
-                            &project.target_path
-                        })
-                        .size(12.0)
-                        .color(if project.target_path.is_empty() {
-                            WARNING
-                        } else {
-                            MUTED
-                        }),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_text_button(ui, LineIcon::Folder, tr(zh, "选择文件夹", "Choose folder"))
-                        .clicked()
-                    {
-                        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                            project.target_path = path.to_string_lossy().into_owned();
-                        }
-                    }
-                });
-            });
-        });
-}
-
-fn session_selection_card(ui: &mut egui::Ui, project: &mut UiProject, zh: bool) {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(9.0)
-        .inner_margin(Margin::symmetric(14, 11))
+    panel()
+        .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 if selection_control(ui, project.state(), "").clicked() {
                     project.set_selected(project.state() != CheckState::All);
                 }
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&project.original_cwd)
-                            .size(14.0)
-                            .strong()
-                            .color(TEXT),
-                    )
-                    .truncate(),
-                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(format!(
-                        "{} {}",
-                        project.selected_count(),
-                        tr(zh, "个已选", "selected")
-                    ));
+                    if icon_text_button(ui, LineIcon::Folder, tr(zh, "选择目录", "Choose folder"))
+                        .clicked()
+                    {
+                        pick_folder(&mut project.target_path);
+                    }
+                    ui.vertical(|ui| {
+                        ui.add(egui::Label::new(heading(&project.original_cwd, 14.0)).truncate())
+                            .on_hover_text(&project.original_cwd);
+                        if project.target_path.is_empty() {
+                            ui.label(
+                                RichText::new(tr(
+                                    zh,
+                                    "请选择本机项目目录",
+                                    "Choose a local project folder",
+                                ))
+                                .size(12.5)
+                                .color(WARNING),
+                            );
+                        } else {
+                            truncated(
+                                ui,
+                                &project.target_path,
+                                12.5,
+                                if project.is_ready() {
+                                    ACCENT_DARK
+                                } else {
+                                    WARNING
+                                },
+                            );
+                        }
+                    });
                 });
             });
-            ui.add_space(7.0);
-            for session in &mut project.sessions {
-                ui.horizontal(|ui| {
-                    ui.add_space(28.0);
-                    let mut selected = session.selected;
-                    if bool_control(ui, &mut selected, "").changed() {
-                        session.selected = selected;
-                    }
-                    ui.add(
-                        egui::Label::new(if session.source.thread.title.is_empty() {
-                            &session.source.thread.id
-                        } else {
-                            &session.source.thread.title
-                        })
-                        .truncate(),
-                    )
-                    .on_hover_text(&session.source.thread.id);
-                    if session.source.thread.archived {
-                        ui.label(
-                            RichText::new(tr(zh, "已归档", "Archived"))
-                                .small()
-                                .color(MUTED),
-                        );
-                    }
-                    if let Some(updated) =
-                        chrono::DateTime::from_timestamp(session.source.thread.updated_at, 0)
-                    {
-                        ui.label(
-                            RichText::new(
-                                updated
-                                    .with_timezone(&chrono::Local)
-                                    .format("%Y-%m-%d %H:%M")
-                                    .to_string(),
-                            )
-                            .small()
-                            .color(MUTED),
-                        );
-                    }
-                });
-            }
         });
 }
 
@@ -2941,139 +2429,98 @@ fn tr<'a>(chinese: bool, chinese_text: &'a str, english_text: &'a str) -> &'a st
     }
 }
 
+fn nav_group(ui: &mut egui::Ui, label: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.label(RichText::new(label).size(12.0).color(MUTED));
+    });
+    ui.add_space(1.0);
+}
+
 fn nav_button(ui: &mut egui::Ui, page: &mut Page, value: Page, icon: LineIcon, label: &str) {
     let selected = *page == value;
-    let response = egui::Frame::new()
-        .fill(if selected {
-            Color32::from_rgb(232, 243, 240)
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
+    let color = if selected { ACCENT_DARK } else { TEXT };
+    if selected || response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 9.0, if selected { ACTIVE } else { BACKGROUND });
+    }
+    focus_ring(ui, &response);
+    paint_line_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.left_center() + Vec2::new(24.0, 0.0), Vec2::splat(19.0)),
+        icon,
+        if selected { ACCENT } else { MUTED },
+    );
+    ui.painter().text(
+        rect.left_center() + Vec2::new(47.0, OPTICAL_TEXT_OFFSET_Y),
+        Align2::LEFT_CENTER,
+        label,
+        if selected {
+            bold(14.0)
         } else {
-            Color32::TRANSPARENT
-        })
-        .corner_radius(8.0)
-        .inner_margin(Margin::symmetric(16, 10))
-        .show(ui, |ui| {
-            ui.set_width(176.0);
-            ui.horizontal(|ui| {
-                line_icon(ui, icon, 17.0, if selected { ACCENT } else { MUTED });
-                ui.add_space(6.0);
-                optical_label(
-                    ui,
-                    RichText::new(label).size(14.0).strong().color(if selected {
-                        TEXT
-                    } else {
-                        MUTED
-                    }),
-                );
-            });
-        })
-        .response;
-    if response.interact(egui::Sense::click()).clicked() {
+            FontId::proportional(14.0)
+        },
+        color,
+    );
+    if response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
         *page = value;
     }
 }
 
 fn page_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).size(24.0).strong().color(TEXT));
-    ui.add_space(4.0);
-    ui.label(RichText::new(subtitle).size(13.0).color(MUTED));
-    ui.add_space(16.0);
+    title_row(ui, title, subtitle, |_| {});
 }
 
-fn stepper(ui: &mut egui::Ui, active: ImportStep, zh: bool) {
-    ui.horizontal(|ui| {
-        step(
-            ui,
-            "1",
-            tr(zh, "选择目录", "Choose folders"),
-            active != ImportStep::Choose,
-            active == ImportStep::Choose,
-        );
-        line(ui, active != ImportStep::Choose);
-        step(
-            ui,
-            "2",
-            tr(zh, "映射与选择", "Map and select"),
-            active == ImportStep::Preview,
-            active == ImportStep::Select,
-        );
-        line(ui, active == ImportStep::Preview);
-        step(
-            ui,
-            "3",
-            tr(zh, "确认导入", "Confirm import"),
-            false,
-            active == ImportStep::Preview,
-        );
+fn parent_mapping(ui: &mut egui::Ui, source: &mut String, target: &mut String, zh: bool) -> bool {
+    let mut apply = false;
+    ui.collapsing(tr(zh, "批量映射父目录", "Map parent folders"), |ui| {
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 200.0) * 0.5;
+            text_field(
+                ui,
+                source,
+                tr(zh, "旧父目录", "Previous parent"),
+                LineIcon::Folder,
+                width,
+            );
+            line_icon(ui, LineIcon::Arrow, 17.0, MUTED);
+            text_field(
+                ui,
+                target,
+                tr(zh, "新父目录", "Local parent"),
+                LineIcon::Folder,
+                width,
+            );
+            if icon_only_button(
+                ui,
+                LineIcon::Folder,
+                tr(zh, "选择新父目录", "Choose local parent"),
+            )
+            .clicked()
+            {
+                pick_folder(target);
+            }
+            apply = secondary_button(ui, None, tr(zh, "自动匹配", "Auto match")).clicked();
+        });
     });
-}
-
-fn step(ui: &mut egui::Ui, number: &str, label: &str, completed: bool, active: bool) {
-    let color = if completed || active { ACCENT } else { MUTED };
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-    ui.painter()
-        .circle_stroke(rect.center(), 8.0, Stroke::new(1.5_f32, color));
-    if completed {
-        paint_line_icon(ui.painter(), rect.shrink(4.0), LineIcon::Check, color);
-    } else {
-        ui.painter().text(
-            rect.center() + Vec2::new(0.0, OPTICAL_TEXT_OFFSET_Y),
-            Align2::CENTER_CENTER,
-            number,
-            FontId::proportional(12.0),
-            color,
-        );
-    }
-    optical_label(ui, RichText::new(label).size(13.0).strong().color(color));
-}
-
-fn line(ui: &mut egui::Ui, active: bool) {
-    let (_, painter) = ui.allocate_painter(Vec2::new(48.0, 1.0), egui::Sense::hover());
-    painter.line_segment(
-        [
-            painter.clip_rect().left_center(),
-            painter.clip_rect().right_center(),
-        ],
-        Stroke::new(1.0_f32, if active { ACCENT } else { BORDER }),
-    );
+    apply
 }
 
 fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(10.0)
-        .inner_margin(20.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            content(ui);
-        });
-}
-
-fn folder_row(ui: &mut egui::Ui, label: &str, value: &mut String, button: &str) {
-    ui.label(RichText::new(label).size(14.0).strong().color(TEXT));
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let width = (ui.available_width() - 154.0).max(260.0);
-        ui.add(
-            egui::TextEdit::singleline(value)
-                .desired_width(width)
-                .hint_text("Path / 路径"),
-        );
-        if icon_text_button(ui, LineIcon::Folder, button).clicked() {
-            if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                *value = path.to_string_lossy().into_owned();
-            }
-        }
+    panel().inner_margin(18.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        content(ui);
     });
 }
 
 fn badge(ui: &mut egui::Ui, text: &str, active: bool) {
     egui::Frame::new()
-        .fill(if active {
-            Color32::from_rgb(228, 241, 238)
-        } else {
-            Color32::from_rgb(238, 240, 237)
-        })
+        .fill(if active { ACTIVE } else { SUBTLE })
         .corner_radius(20.0)
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
@@ -3099,6 +2546,7 @@ fn selection_control(ui: &mut egui::Ui, state: CheckState, label: &str) -> egui:
         })
         .response
         .interact(Sense::click());
+    focus_ring(ui, &response);
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -3137,23 +2585,34 @@ fn optical_label(ui: &mut egui::Ui, text: RichText) -> egui::Response {
 
 fn check_icon(ui: &mut egui::Ui, state: CheckState) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-    let box_rect = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+    paint_check(ui.painter(), rect.center(), state);
+}
+
+fn paint_check(painter: &egui::Painter, center: Pos2, state: CheckState) {
+    let box_rect = Rect::from_center_size(center, Vec2::splat(15.0));
     let active = state != CheckState::None;
-    ui.painter().rect_filled(
+    painter.rect_filled(
         box_rect,
         3.5,
         if active { ACCENT } else { Color32::TRANSPARENT },
     );
-    ui.painter().rect_stroke(
+    painter.rect_stroke(
         box_rect,
         3.5,
-        Stroke::new(1.4_f32, if active { ACCENT } else { MUTED }),
+        Stroke::new(
+            1.4_f32,
+            if active {
+                ACCENT
+            } else {
+                Color32::from_rgb(151, 168, 179)
+            },
+        ),
         StrokeKind::Inside,
     );
     match state {
         CheckState::None => {}
         CheckState::Partial => {
-            ui.painter().line_segment(
+            painter.line_segment(
                 [
                     Pos2::new(box_rect.left() + 3.5, box_rect.center().y),
                     Pos2::new(box_rect.right() - 3.5, box_rect.center().y),
@@ -3163,7 +2622,7 @@ fn check_icon(ui: &mut egui::Ui, state: CheckState) {
         }
         CheckState::All => {
             paint_line_icon(
-                ui.painter(),
+                painter,
                 box_rect.shrink(3.0),
                 LineIcon::Check,
                 Color32::WHITE,
@@ -3179,9 +2638,9 @@ fn line_icon(ui: &mut egui::Ui, icon: LineIcon, size: f32, color: Color32) {
 
 fn icon_only_button(ui: &mut egui::Ui, icon: LineIcon, hover_text: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    focus_ring(ui, &response);
     if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, 6.0, Color32::from_rgb(236, 240, 237));
+        ui.painter().rect_filled(rect, 6.0, TINT);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     paint_line_icon(ui.painter(), rect.shrink(6.0), icon, MUTED);
@@ -3200,8 +2659,8 @@ fn secondary_button(ui: &mut egui::Ui, icon: Option<LineIcon>, label: &str) -> e
     let icon_space = if icon.is_some() { 22.0 } else { 0.0 };
     let width = galley.size().x + icon_space + 24.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width.max(72.0), 34.0), Sense::click());
-    let fill = if response.hovered() {
-        Color32::from_rgb(241, 244, 241)
+    let fill = if response.hovered() || response.has_focus() {
+        TINT
     } else {
         SURFACE
     };
@@ -3232,6 +2691,7 @@ fn secondary_button(ui: &mut egui::Ui, icon: Option<LineIcon>, label: &str) -> e
         galley,
         TEXT,
     );
+    focus_ring(ui, &response);
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -3241,7 +2701,7 @@ fn secondary_button(ui: &mut egui::Ui, icon: Option<LineIcon>, label: &str) -> e
 fn status_message(ui: &mut egui::Ui, icon: LineIcon, color: Color32, text: &str) {
     ui.horizontal(|ui| {
         line_icon(ui, icon, 15.0, color);
-        optical_label(ui, RichText::new(text).size(13.0).color(color));
+        ui.add(egui::Label::new(RichText::new(text).size(13.0).color(color)).wrap());
     });
 }
 
@@ -3252,29 +2712,118 @@ fn paint_line_icon(painter: &egui::Painter, rect: Rect, icon: LineIcon, color: C
     let point = |x_value: f32, y_value: f32| Pos2::new(x(x_value), y(y_value));
     match icon {
         LineIcon::Brand => {
-            painter.rect_stroke(rect.shrink(2.0), 4.0, stroke, StrokeKind::Inside);
-            painter.line_segment([point(0.32, 0.34), point(0.68, 0.34)], stroke);
-            painter.line_segment([point(0.32, 0.52), point(0.58, 0.52)], stroke);
-            painter.circle_filled(point(0.68, 0.68), 1.6, color);
+            painter.rect_filled(rect, 10.0, ACCENT);
+            let s = Stroke::new(2.1_f32, Color32::WHITE);
+            for (h, start, end, dy) in [(0.37, 0.23, 0.77, -0.14), (0.63, 0.77, 0.23, 0.14)] {
+                painter.line_segment([point(start, h), point(end, h)], s);
+                painter.line_segment([point(end, h), point(end + dy, h + dy)], s);
+            }
         }
-        LineIcon::Import => {
+        LineIcon::Import | LineIcon::Export => {
+            let (a, b, dy) = if matches!(icon, LineIcon::Import) {
+                (0.09, 0.62, -0.21)
+            } else {
+                (0.62, 0.09, 0.21)
+            };
+            painter.line_segment([point(0.5, a), point(0.5, b)], stroke);
+            painter.add(egui::Shape::line(
+                vec![point(0.28, b + dy), point(0.5, b), point(0.72, b + dy)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    point(0.12, 0.57),
+                    point(0.12, 0.87),
+                    point(0.88, 0.87),
+                    point(0.88, 0.57),
+                ],
+                stroke,
+            ));
+        }
+        LineIcon::Desktop => {
             painter.rect_stroke(
-                Rect::from_min_max(point(0.13, 0.2), point(0.55, 0.8)),
+                Rect::from_min_max(point(0.06, 0.12), point(0.94, 0.72)),
                 2.0,
                 stroke,
                 StrokeKind::Inside,
             );
-            painter.line_segment([point(0.42, 0.5), point(0.88, 0.5)], stroke);
-            painter.line_segment([point(0.7, 0.32), point(0.88, 0.5)], stroke);
-            painter.line_segment([point(0.7, 0.68), point(0.88, 0.5)], stroke);
+            painter.line_segment([point(0.5, 0.72), point(0.5, 0.89)], stroke);
+            painter.line_segment([point(0.28, 0.89), point(0.72, 0.89)], stroke);
         }
-        LineIcon::Export => {
-            painter.line_segment([point(0.5, 0.12), point(0.5, 0.65)], stroke);
-            painter.line_segment([point(0.3, 0.45), point(0.5, 0.65)], stroke);
-            painter.line_segment([point(0.7, 0.45), point(0.5, 0.65)], stroke);
-            painter.line_segment([point(0.18, 0.82), point(0.82, 0.82)], stroke);
-            painter.line_segment([point(0.18, 0.82), point(0.18, 0.66)], stroke);
-            painter.line_segment([point(0.82, 0.82), point(0.82, 0.66)], stroke);
+        LineIcon::Terminal => {
+            painter.rect_stroke(
+                Rect::from_min_max(point(0.06, 0.12), point(0.94, 0.88)),
+                3.0,
+                stroke,
+                StrokeKind::Inside,
+            );
+            painter.add(egui::Shape::line(
+                vec![point(0.25, 0.34), point(0.4, 0.49), point(0.25, 0.64)],
+                stroke,
+            ));
+            painter.line_segment([point(0.5, 0.65), point(0.73, 0.65)], stroke);
+        }
+        LineIcon::Search => {
+            painter.circle_stroke(point(0.42, 0.42), rect.width() * 0.3, stroke);
+            painter.line_segment([point(0.66, 0.66), point(0.88, 0.88)], stroke);
+        }
+        LineIcon::Close => {
+            painter.line_segment([point(0.2, 0.2), point(0.8, 0.8)], stroke);
+            painter.line_segment([point(0.8, 0.2), point(0.2, 0.8)], stroke);
+        }
+        LineIcon::Arrow => {
+            painter.line_segment([point(0.09, 0.5), point(0.9, 0.5)], stroke);
+            painter.add(egui::Shape::line(
+                vec![point(0.56, 0.16), point(0.9, 0.5), point(0.56, 0.84)],
+                stroke,
+            ));
+        }
+        LineIcon::Refresh => {
+            let arc = (0..=26)
+                .map(|i| {
+                    rect.center() + Vec2::angled(-0.46 + i as f32 * 0.202) * rect.width() * 0.36
+                })
+                .collect();
+            painter.add(egui::Shape::line(arc, stroke));
+            painter.add(egui::Shape::line(
+                vec![point(0.62, 0.33), point(0.84, 0.33), point(0.84, 0.1)],
+                stroke,
+            ));
+        }
+        LineIcon::Shield => {
+            painter.add(egui::Shape::line(
+                vec![
+                    point(0.5, 0.06),
+                    point(0.86, 0.2),
+                    point(0.84, 0.56),
+                    point(0.76, 0.74),
+                    point(0.5, 0.93),
+                    point(0.24, 0.74),
+                    point(0.16, 0.56),
+                    point(0.14, 0.2),
+                    point(0.5, 0.06),
+                ],
+                stroke,
+            ));
+            paint_line_icon(
+                painter,
+                rect.shrink(rect.width() * 0.26),
+                LineIcon::Check,
+                color,
+            );
+        }
+        LineIcon::Edit => {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    point(0.12, 0.88),
+                    point(0.16, 0.65),
+                    point(0.72, 0.09),
+                    point(0.91, 0.28),
+                    point(0.35, 0.84),
+                ],
+                stroke,
+            ));
+            painter.line_segment([point(0.56, 0.25), point(0.75, 0.44)], stroke);
         }
         LineIcon::Recovery => {
             painter.circle_stroke(
@@ -3365,7 +2914,7 @@ fn sticky_action_bar(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn primary_action(ui: &mut egui::Ui, text: &str, enabled: bool) -> egui::Response {
-    filled_action(ui, text, enabled, ACCENT, Color32::from_rgb(25, 96, 90))
+    filled_action(ui, text, enabled, ACCENT, ACCENT_DARK)
 }
 
 fn danger_action(ui: &mut egui::Ui, text: &str) -> egui::Response {
@@ -3379,7 +2928,7 @@ fn filled_action(
     normal_fill: Color32,
     hover_fill: Color32,
 ) -> egui::Response {
-    let font = FontId::proportional(14.0);
+    let font = bold(14.0);
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_owned(), font, Color32::WHITE);
@@ -3389,9 +2938,9 @@ fn filled_action(
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), sense);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 39.0), sense);
     let fill = if !enabled {
-        Color32::from_rgb(132, 183, 178)
+        Color32::from_rgb(123, 151, 154)
     } else if response.hovered() {
         hover_fill
     } else {
@@ -3406,28 +2955,49 @@ fn filled_action(
         galley,
         Color32::WHITE,
     );
+    focus_ring(ui, &response);
     if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response
 }
 
-fn summary_metric(ui: &mut egui::Ui, label: &str, value: usize) {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(9.0)
-        .inner_margin(Margin::symmetric(18, 12))
-        .show(ui, |ui| {
-            ui.set_min_width(120.0);
-            ui.label(
-                RichText::new(value.to_string())
-                    .size(22.0)
-                    .strong()
-                    .color(TEXT),
+fn metric_strip<const N: usize>(ui: &mut egui::Ui, entries: [(&str, usize); N]) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
+    let p = ui.painter();
+    p.rect(
+        rect,
+        11.0,
+        SURFACE,
+        Stroke::new(1.0_f32, BORDER),
+        StrokeKind::Inside,
+    );
+    let width = rect.width() / N as f32;
+    for (i, (name, value)) in entries.iter().enumerate() {
+        let x = rect.left() + width * i as f32;
+        if i != 0 {
+            p.vline(
+                x,
+                rect.top() + 14.0..=rect.bottom() - 14.0,
+                Stroke::new(1.0_f32, BORDER),
             );
-            ui.label(RichText::new(label).small().color(MUTED));
-        });
+        }
+        let y = rect.center().y + OPTICAL_TEXT_OFFSET_Y;
+        p.text(
+            Pos2::new(x + width * 0.5, y - 10.0),
+            Align2::CENTER_CENTER,
+            value,
+            bold(19.0),
+            if i == 0 { ACCENT_DARK } else { TEXT },
+        );
+        p.text(
+            Pos2::new(x + width * 0.5, y + 13.0),
+            Align2::CENTER_CENTER,
+            name,
+            FontId::proportional(12.0),
+            MUTED,
+        );
+    }
 }
 
 fn confirmation(
@@ -3460,7 +3030,7 @@ fn confirmation(
                     .fill(if destructive {
                         Color32::from_rgb(249, 235, 233)
                     } else {
-                        Color32::from_rgb(228, 241, 238)
+                        ACTIVE
                     })
                     .corner_radius(9.0)
                     .inner_margin(8.0)
@@ -3494,7 +3064,7 @@ fn confirmation(
             ui.label(RichText::new(message).size(13.0).color(TEXT));
             ui.add_space(14.0);
             egui::Frame::new()
-                .fill(Color32::from_rgb(247, 248, 245))
+                .fill(SUBTLE)
                 .corner_radius(9.0)
                 .inner_margin(Margin::symmetric(14, 11))
                 .show(ui, |ui| {
@@ -3541,6 +3111,7 @@ fn import_success_modal(
     summary: &ImportSummary,
     close: &mut bool,
     zh: bool,
+    target: ImportTarget,
 ) {
     let response = egui::Modal::new(egui::Id::new("import-success"))
         .backdrop_color(Color32::from_black_alpha(72))
@@ -3555,7 +3126,7 @@ fn import_success_modal(
             ui.set_width(430.0);
             ui.horizontal(|ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(228, 241, 238))
+                    .fill(ACTIVE)
                     .corner_radius(24.0)
                     .inner_margin(10.0)
                     .show(ui, |ui| {
@@ -3582,16 +3153,16 @@ fn import_success_modal(
                 });
             });
             ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                summary_metric(ui, tr(zh, "新增会话", "New sessions"), summary.imported);
-                ui.add_space(8.0);
-                summary_metric(ui, tr(zh, "刷新索引", "Refreshed"), summary.refreshed);
-                ui.add_space(8.0);
-                summary_metric(ui, tr(zh, "重复跳过", "Duplicates"), summary.skipped);
-            });
+            metric_strip(
+                ui,
+                [
+                    (tr(zh, "写入对话", "Chats written"), summary.imported),
+                    (tr(zh, "刷新索引", "Refreshed"), summary.refreshed),
+                ],
+            );
             ui.add_space(14.0);
             egui::Frame::new()
-                .fill(Color32::from_rgb(247, 248, 245))
+                .fill(SUBTLE)
                 .corner_radius(9.0)
                 .inner_margin(Margin::symmetric(14, 11))
                 .show(ui, |ui| {
@@ -3609,11 +3180,18 @@ fn import_success_modal(
                     );
                     ui.add_space(5.0);
                     ui.label(
-                        RichText::new(tr(
-                            zh,
-                            "CLI 模式：在所选工作文件夹打开终端，运行 codex resume 并选择会话继续。Desktop 模式：重新打开应用。",
-                            "CLI: open a terminal in the selected work folder and run codex resume. Desktop: reopen the app.",
-                        ))
+                        RichText::new(match target {
+                            ImportTarget::Cli => tr(
+                                zh,
+                                "在工作文件夹中打开终端，运行 codex resume 并选择对话继续。",
+                                "Run codex resume from the selected work folder and choose a chat.",
+                            ),
+                            ImportTarget::Desktop => tr(
+                                zh,
+                                "重新打开 ChatGPT Desktop 查看对话。",
+                                "Reopen ChatGPT Desktop to see your chats.",
+                            ),
+                        })
                         .size(13.0)
                         .color(TEXT),
                     );
@@ -3649,7 +3227,7 @@ fn completion_notice_modal(
             ui.set_width(430.0);
             ui.horizontal(|ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(228, 241, 238))
+                    .fill(ACTIVE)
                     .corner_radius(24.0)
                     .inner_margin(10.0)
                     .show(ui, |ui| {
@@ -3667,7 +3245,7 @@ fn completion_notice_modal(
             if !notice.detail.is_empty() {
                 ui.add_space(16.0);
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(247, 248, 245))
+                    .fill(SUBTLE)
                     .corner_radius(9.0)
                     .inner_margin(Margin::symmetric(14, 11))
                     .show(ui, |ui| {
@@ -3708,11 +3286,9 @@ fn action_label(action: &MergeAction, zh: bool) -> &'static str {
 fn action_badge(ui: &mut egui::Ui, action: &MergeAction, zh: bool) {
     let color = action_color(action);
     let fill = match action {
-        MergeAction::Import | MergeAction::ReplaceWithLonger => Color32::from_rgb(228, 241, 238),
+        MergeAction::Import | MergeAction::ReplaceWithLonger => ACTIVE,
         MergeAction::Conflict => Color32::from_rgb(249, 235, 233),
-        MergeAction::SkipIdentical | MergeAction::KeepTargetLonger => {
-            Color32::from_rgb(238, 240, 237)
-        }
+        MergeAction::SkipIdentical | MergeAction::KeepTargetLonger => SUBTLE,
     };
     egui::Frame::new()
         .fill(fill)
@@ -3732,14 +3308,8 @@ fn action_color(action: &MergeAction) -> Color32 {
     match action {
         MergeAction::Import | MergeAction::ReplaceWithLonger => ACCENT,
         MergeAction::SkipIdentical | MergeAction::KeepTargetLonger => MUTED,
-        MergeAction::Conflict => Color32::from_rgb(180, 64, 58),
+        MergeAction::Conflict => DANGER,
     }
-}
-
-fn format_date(timestamp: i64) -> String {
-    chrono::DateTime::from_timestamp(timestamp, 0)
-        .map(|value| value.format("%Y-%m-%d").to_string())
-        .unwrap_or_else(|| "Unknown / 日期未知".to_owned())
 }
 
 fn optional_path(value: &str) -> Option<PathBuf> {
@@ -3755,11 +3325,20 @@ fn display_error(error: impl std::fmt::Display) -> String {
 }
 
 fn configure_style(context: &egui::Context) {
+    context.set_theme(egui::ThemePreference::Light);
     let mut visuals = egui::Visuals::light();
     visuals.panel_fill = BACKGROUND;
     visuals.window_fill = SURFACE;
-    visuals.extreme_bg_color = Color32::from_rgb(241, 242, 239);
-    visuals.selection.bg_fill = ACCENT;
+    visuals.extreme_bg_color = SUBTLE;
+    visuals.override_text_color = Some(TEXT);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.inactive.weak_bg_fill = SURFACE;
+    visuals.widgets.hovered.weak_bg_fill = TINT;
+    visuals.selection.bg_fill = Color32::from_rgb(185, 232, 221);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     visuals.hyperlink_color = ACCENT;
     visuals.widgets.inactive.corner_radius = 7.0.into();
     visuals.widgets.hovered.corner_radius = 7.0.into();
@@ -3782,9 +3361,12 @@ fn configure_style(context: &egui::Context) {
         TextStyle::Small,
         FontId::new(12.0, FontFamily::Proportional),
     );
-    style.spacing.item_spacing = Vec2::new(8.0, 7.0);
+    style.spacing.item_spacing = Vec2::new(8.0, 5.0);
     style.spacing.button_padding = Vec2::new(12.0, 7.0);
-    style.spacing.interact_size.y = 34.0;
+    style.spacing.interact_size.y = 24.0;
+    style.interaction.tooltip_delay = 0.7;
+    style.animation_time = 0.1;
+    style.spacing.scroll.floating = true;
     context.set_style(style);
 }
 
@@ -3802,23 +3384,52 @@ fn install_system_font(context: &egui::Context) {
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ]
     };
-    let Some(bytes) = candidates
+    let system = candidates
         .into_iter()
-        .find_map(|path| std::fs::read(path).ok())
-    else {
-        return;
-    };
+        .find_map(|path| std::fs::read(path).ok());
     let mut fonts = FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("system-ui".to_owned(), FontData::from_owned(bytes).into());
+    if let Some(bytes) = system {
+        fonts
+            .font_data
+            .insert("system-ui".to_owned(), FontData::from_owned(bytes).into());
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "system-ui".to_owned());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .push("system-ui".to_owned());
+    }
+    let mut bold = fonts.families[&FontFamily::Proportional].clone();
+    let bold_paths: &[&str] = if cfg!(windows) {
+        &[
+            r"C:\Windows\Fonts\msyhbd.ttc",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ]
+    };
+    if let Some(bytes) = bold_paths.iter().find_map(|path| std::fs::read(path).ok()) {
+        fonts
+            .font_data
+            .insert("bold".to_owned(), FontData::from_owned(bytes).into());
+        bold.insert(0, "bold".to_owned());
+    }
     fonts
         .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "system-ui".to_owned());
+        .insert(FontFamily::Name("heading".into()), bold);
     context.set_fonts(fonts);
 }
+
+#[cfg(test)]
+#[path = "gui/interaction_tests.rs"]
+mod interaction_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4189,7 +3800,7 @@ mod tests {
         assert_eq!(projects_selection_state(&projects), CheckState::Partial);
     }
 
-    fn session(id: &str) -> UiSession {
+    pub(super) fn session(id: &str) -> UiSession {
         UiSession {
             selected: true,
             source: SourceSession {

@@ -4,41 +4,49 @@
 
 A community fork of [ChenglongLi777/codex-migrate](https://github.com/ChenglongLi777/codex-migrate) for moving **local Codex code conversations between Windows ChatGPT Desktop and Ubuntu Codex CLI**. Both platforms share the source code, backup format and version; same-platform migration is supported too. Cloud ChatGPT / Chat / Work account history is outside its scope.
 
-The published version is **1.1.0-current.9**. The upstream baseline is v1.0.8, commit `37f5300c15447921baf3b98d8ef09d07a3a60008`. This fork retains the upstream history, attribution and MIT license. It is not affiliated with or endorsed by OpenAI.
+Current prerelease [**1.1.0-current.10**](https://github.com/QShuiOwO/codex-migrate-current/releases/tag/v1.1.0-current.10). The upstream baseline is v1.0.8, commit `37f5300c15447921baf3b98d8ef09d07a3a60008`. This fork retains the upstream history, attribution and MIT license. It is not affiliated with or endorsed by OpenAI.
 
 > **GPT 6.3 Astra Max** assisted with Desktop compatibility checks, the workspace permission path fix, code cleanup and regression testing for current.9.
 
-**Current.9 fixes stale permission paths after moving a project.** For records imported with current.8, preview and reimport the same backup with the same directory mappings. Tested with Windows Desktop `26.1209.2770.0` and `codex-cli 0.177.1`. See [compatibility results](docs/current-validation.md).
+**Current.10 redesigns import, export and rollback.** Drop a backup folder, choose ChatGPT Desktop or Codex CLI, map project folders and review the changes before importing. Search by chat title, project path or ID and filter by archive status.
 
 ## Download and launch
 
-Choose matching platform packages from [Releases](https://github.com/QShuiOwO/codex-migrate-current/releases). Before a version is published, use its PR Actions artifacts or build from source.
+On Windows, [download the single-file GUI](https://github.com/QShuiOwO/codex-migrate-current/releases/download/v1.1.0-current.10/Codex-Migrate-Current-1.1.0-current.10-Standalone-Windows-x64.exe) to run it directly without installing the VC++ runtime. Choose an archive below if you also need the CLI.
 
-| Platform | current.9 release file | Launch the extracted GUI |
+| Platform | current.10 release file | Launch the extracted GUI |
 | --- | --- | --- |
-| Windows x64 | `Codex-Migrate-Current-1.1.0-current.9-Windows-x64.zip` | `codex-migrate-gui.exe` |
-| Ubuntu 24.04 x64 | `Codex-Migrate-Current-1.1.0-current.9-Ubuntu-24.04-x64.tar.gz` | `./codex-migrate-gui` |
+| Windows x64 | `Codex-Migrate-Current-1.1.0-current.10-Windows-x64.zip` | `codex-migrate-gui.exe` |
+| Ubuntu 24.04 x64 | `Codex-Migrate-Current-1.1.0-current.10-Ubuntu-24.04-x64.tar.gz` | `./codex-migrate-gui` |
 
 Each package includes the GUI, CLI, documentation, licenses and binary checksums, with a separate archive `.sha256` file. The Windows MSVC ZIP requires the [Microsoft Visual C++ v14 x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). The Ubuntu GUI uses system X11/Wayland and a file-picker portal; the CLI works without a desktop environment.
 
 ```powershell
 # Windows: compare the archive hash with its .sha256 file
-(Get-FileHash .\Codex-Migrate-Current-1.1.0-current.9-Windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\Codex-Migrate-Current-1.1.0-current.10-Windows-x64.zip -Algorithm SHA256).Hash.ToLower()
 ```
 
 ```bash
 # Ubuntu: verify, extract and launch
-sha256sum -c Codex-Migrate-Current-1.1.0-current.9-Ubuntu-24.04-x64.tar.gz.sha256
-tar -xzf Codex-Migrate-Current-1.1.0-current.9-Ubuntu-24.04-x64.tar.gz
-cd Codex-Migrate-Current-1.1.0-current.9-Ubuntu-24.04-x64
+sha256sum -c Codex-Migrate-Current-1.1.0-current.10-Ubuntu-24.04-x64.tar.gz.sha256
+tar -xzf Codex-Migrate-Current-1.1.0-current.10-Ubuntu-24.04-x64.tar.gz
+cd Codex-Migrate-Current-1.1.0-current.10-Ubuntu-24.04-x64
 ./codex-migrate-gui
 ```
 
-The optional Windows single-file build remains available through `scripts/build-standalone.ps1`. Download it only if that version's Release actually includes it; the historical current.6 standalone EXE does not contain current.9's changes.
+## Using the new interface
+
+- **All results** toggles only the matching chats in import, backup and HTML export. The footer counts selected chats hidden by the filter. Use **Clear all** to start over.
+- When exporting a fork, select the parent count in the footer to see which complete parent chats the backup will include.
+- In **Diagnostics**, roll back one backup from its row. Deleting backups requires explicit selection and confirmation. Refreshing the list clears the deletion checkboxes.
+
+[Import screenshot](https://github.com/QShuiOwO/codex-migrate-current/blob/v1.1.0-current.10/docs/screenshots/current10-import.png) · [Export screenshot](https://github.com/QShuiOwO/codex-migrate-current/blob/v1.1.0-current.10/docs/screenshots/current10-export.png) · [Validation results](docs/current-validation.md)
+
+The current.9 fix for stale workspace permission paths is included. For chats imported with current.8, preview and reimport the original backup with the same folder mappings.
 
 ## Windows to Ubuntu
 
-1. Use **Export sessions** on Windows to select conversations and create `Codex_backup`. Required fork ancestors are included automatically; nothing is selected by default.
+1. Use **Export chats** on Windows to select conversations and create `Codex_backup`. Required fork ancestors are included automatically; nothing is selected by default.
 2. Copy the backup and any needed project files separately to Ubuntu. Close Desktop / CLI sessions using the destination history before importing.
 3. In the Ubuntu GUI, choose **Codex CLI** (the Linux default), load the backup, and normally keep `~/.codex` as the history store.
 4. Map each selected project to a local work folder, including additional workspace/permission directories. Preview and import. The work folder is distinct from the `.codex` history store.
@@ -72,7 +80,7 @@ Copy `Codex_backup` to Windows and select **Desktop** in the import GUI, or run:
 # Review, repeat without --dry-run, then reopen Desktop.
 ```
 
-Use current.9 on both machines, particularly when merging the same UUID back and forth. **Operating system and import target are independent**: Windows users can also choose `--target cli`. Desktop mode retains archive state and registers projects and multiple workspace roots. Linux defaults to `cli`; Windows/macOS default to `desktop`. macOS has not received equivalent integration validation.
+Use current.10 on both machines, particularly when merging the same UUID back and forth. **Operating system and import target are independent**: Windows users can also choose `--target cli`. Desktop mode retains archive state and registers projects and multiple workspace roots. Linux defaults to `cli`; Windows/macOS default to `desktop`. macOS has not received equivalent integration validation.
 
 ## Behavior and data scope
 

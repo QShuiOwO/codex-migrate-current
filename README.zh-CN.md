@@ -4,37 +4,45 @@
 
 基于 [ChenglongLi777/codex-migrate](https://github.com/ChenglongLi777/codex-migrate) 的社区 Fork，用于在 **Windows ChatGPT Desktop 与 Ubuntu Codex CLI** 之间迁移本地 Codex 代码对话。两端共用源码、备份格式和版本号，也支持同平台迁移。不迁移普通 ChatGPT / Chat / Work 云端账号历史。
 
-GitHub 已发布 **1.1.0-current.9**。上游基线为 v1.0.8、提交 `37f5300c15447921baf3b98d8ef09d07a3a60008`。保留原仓库历史、署名及 MIT 许可证。本项目与 OpenAI 不存在隶属或官方背书关系。
+当前预发布版为 [**1.1.0-current.10**](https://github.com/QShuiOwO/codex-migrate-current/releases/tag/v1.1.0-current.10)。上游基线为 v1.0.8、提交 `37f5300c15447921baf3b98d8ef09d07a3a60008`。保留原仓库历史、署名及 MIT 许可证。本项目与 OpenAI 不存在隶属或官方背书关系。
 
 > **GPT 6.3 Astra Max** 协助完成了 current.9 的 Desktop 兼容性检查、历史权限路径修复、代码整理和回归测试。
 
-**current.9 修复了更换项目目录后，历史权限记录仍指向旧目录的问题。** 已用 current.8 迁移的记录，可以用原备份和相同目录映射重新预览、导入。已在 Windows Desktop `26.1209.2770.0` 和 `codex-cli 0.177.1` 上验证。详见 [兼容性记录](docs/current-validation.md)。
+**current.10 重新设计了导入、导出和回滚界面。** 拖入备份文件夹后，选择 ChatGPT Desktop 或 Codex CLI，按项目映射目录，再预览并确认导入。支持按标题、项目路径或 ID 搜索，并可筛选活动或归档对话。
 
 ## 下载与启动
 
-在 [Releases](https://github.com/QShuiOwO/codex-migrate-current/releases) 选择相同版本的两个平台包；尚未发布的版本可从对应 PR 的 Actions 获取构建产物，也可从源码构建。
+Windows 用户可[直接下载单文件 EXE](https://github.com/QShuiOwO/codex-migrate-current/releases/download/v1.1.0-current.10/Codex-Migrate-Current-1.1.0-current.10-Standalone-Windows-x64.exe)，无需解压或另装 VC++ 运行库。需要命令行工具时，请下载下表中的压缩包。
 
-| 平台 | current.9 发布文件 | 解压后启动 GUI |
+| 平台 | current.10 发布文件 | 解压后启动 GUI |
 | --- | --- | --- |
-| Windows x64 | `Codex-Migrate-Current-1.1.0-current.9-Windows-x64.zip` | `codex-migrate-gui.exe` |
-| Ubuntu 24.04 x64 | `Codex-Migrate-Current-1.1.0-current.9-Ubuntu-24.04-x64.tar.gz` | `./codex-migrate-gui` |
+| Windows x64 | `Codex-Migrate-Current-1.1.0-current.10-Windows-x64.zip` | `codex-migrate-gui.exe` |
+| Ubuntu 24.04 x64 | `Codex-Migrate-Current-1.1.0-current.10-Ubuntu-24.04-x64.tar.gz` | `./codex-migrate-gui` |
 
 每个包包含 GUI、CLI、说明、许可和程序校验值，另附压缩包 `.sha256`。Windows MSVC ZIP 需要 [Microsoft Visual C++ v14 x64 运行库](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)。Ubuntu GUI 使用系统 X11/Wayland 和文件选择器；命令行不需要桌面环境。
 
 ```powershell
 # Windows：核对压缩包校验值
-(Get-FileHash .\Codex-Migrate-Current-1.1.0-current.9-Windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+(Get-FileHash .\Codex-Migrate-Current-1.1.0-current.10-Windows-x64.zip -Algorithm SHA256).Hash.ToLower()
 ```
 
 ```bash
 # Ubuntu：核对、解压和启动
-sha256sum -c Codex-Migrate-Current-1.1.0-current.9-Ubuntu-24.04-x64.tar.gz.sha256
-tar -xzf Codex-Migrate-Current-1.1.0-current.9-Ubuntu-24.04-x64.tar.gz
-cd Codex-Migrate-Current-1.1.0-current.9-Ubuntu-24.04-x64
+sha256sum -c Codex-Migrate-Current-1.1.0-current.10-Ubuntu-24.04-x64.tar.gz.sha256
+tar -xzf Codex-Migrate-Current-1.1.0-current.10-Ubuntu-24.04-x64.tar.gz
+cd Codex-Migrate-Current-1.1.0-current.10-Ubuntu-24.04-x64
 ./codex-migrate-gui
 ```
 
-Windows 单文件独立 EXE 构建流程仍保留在 `scripts/build-standalone.ps1`。它是单独的可选打包流程，只有在相同版本的 Release 中实际附带时才作为该版本下载项；历史 current.6 EXE 不包含 current.9 的跨平台改动。
+## 新版界面
+
+- 在导入、导出或导出 HTML 时使用 **全选结果**，只会切换匹配的对话。底部显示筛选范围外仍被勾选的数量。需要重新选择时，点击 **清空选择**。
+- 导出分叉对话时，点击底部的父对话提示，可查看备份会包含哪些完整的父对话。
+- **诊断与回滚** 页可逐条回滚。删除备份需要单独勾选并确认，刷新后默认不勾选。
+
+[导入界面](https://github.com/QShuiOwO/codex-migrate-current/blob/v1.1.0-current.10/docs/screenshots/current10-import.png) · [导出界面](https://github.com/QShuiOwO/codex-migrate-current/blob/v1.1.0-current.10/docs/screenshots/current10-export.png) · [验证记录](docs/current-validation.md)
+
+本版保留了 current.9 对历史权限路径的修复。用 current.8 迁移过的记录，可用原备份和相同目录映射重新预览、导入。
 
 ## Windows → Ubuntu
 
@@ -72,7 +80,7 @@ Ubuntu GUI 可按项目或会话选择性导出；CLI 可重复使用 `--thread`
 # 检查计划后去掉 --dry-run，完成后重新打开 Desktop。
 ```
 
-建议两端都更新到 current.9，特别是对相同 UUID 进行往返合并时。**操作系统与导入目标独立**：Windows 也可选择 `--target cli`。Desktop 模式保留备份中的归档状态，并注册项目和多根工作区。Linux 默认 `cli`，Windows/macOS 默认 `desktop`；macOS 尚无本次同等验证。
+建议两端都更新到 current.10，特别是对相同 UUID 进行往返合并时。**操作系统与导入目标独立**：Windows 也可选择 `--target cli`。Desktop 模式保留备份中的归档状态，并注册项目和多根工作区。Linux 默认 `cli`，Windows/macOS 默认 `desktop`；macOS 尚无本次同等验证。
 
 ## 功能与数据范围
 

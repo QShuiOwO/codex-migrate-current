@@ -1,6 +1,6 @@
 [package]
 name = "codex-migrate"
-version = "1.1.0-current.9"
+version = "1.1.0-current.10"
 edition = "2021"
 description = "Cross-platform migration and repair tool for local Codex sessions"
 license = "MIT"
