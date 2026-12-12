@@ -79,7 +79,7 @@ def main():
         assert {t['id'] for t in listed} == {child, legacy}, listed
         assert not server.call('thread/list', {'cwd': str(assets)})['data']
         resumed = server.call('thread/resume', {'threadId': child, 'excludeTurns': True})['thread']
-        assert resumed['cwd'] == str(work) and resumed['historyMode'] == 'paginated'
+        assert os.path.samefile(resumed['cwd'], work) and resumed['historyMode'] == 'paginated'
         items = server.call('thread/items/list', {'threadId': child, 'limit': 100})['data']
         assert len(items) == 4 and 'Parent history' in json.dumps(items) and 'Migrated CLI child' in json.dumps(items)
         legacy_history = server.call('thread/read', {'threadId': legacy, 'includeTurns': True})
@@ -87,7 +87,10 @@ def main():
     finally:
         server.close()
     with closing(sqlite3.connect(target / 'state_5.sqlite')) as db:
-        assert db.execute('SELECT archived, source, cwd FROM threads WHERE id=?', (child,)).fetchone() == (0, 'cli', str(work))
+        archived, source_kind, cwd = db.execute(
+            'SELECT archived, source, cwd FROM threads WHERE id=?', (child,)
+        ).fetchone()
+        assert (archived, source_kind) == (0, 'cli') and os.path.samefile(cwd, work)
         assert db.execute('SELECT archived FROM threads WHERE id=?', (parent,)).fetchone()[0] == 1
         assert db.execute('SELECT count(*) FROM projects').fetchone()[0] == 0
     record('Native cwd-filtered interactive list and resume by UUID; full fork and legacy history readable')
@@ -109,7 +112,7 @@ def main():
     server = Server(args.codex_bin, desktop)
     try:
         assert len(server.call('thread/items/list', {'threadId': child})['data']) == 4
-        assert server.call('thread/read', {'threadId': child})['thread']['cwd'] == str(desktop_work)
+        assert os.path.samefile(server.call('thread/read', {'threadId': child})['thread']['cwd'], desktop_work)
     finally:
         server.close()
     record('Ubuntu export reimports through Desktop engine with project and ancestor history preserved')

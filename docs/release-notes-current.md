@@ -1,17 +1,21 @@
-## Codex Migrate Current 1.1.0-current.8
+## Codex Migrate Current 1.1.0-current.9
 
-修复选择性导出分叉会话时误报 `source contains duplicate thread IDs; resolve duplicate rollout files before export` 的问题。建议遇到该提示的 current.7 用户升级；无需删除原始对话文件。
+> **本次更新使用了 GPT 6.3 Astra Max 辅助开发。** 它参与了 Desktop 兼容性检查、历史权限路径修复、代码整理和回归测试。
 
-部分分叉记录同时包含自身会话头和复制进来的父会话头。旧扫描器使用后出现的父 ID 覆盖子 ID，使不同会话被当成重复记录。current.8 以首条会话头确定 ID、工作目录、模型服务商和继承信息，继续保留全部历史消息。真正重复的会话文件仍会被阻止导出。
+从旧电脑迁移对话并更换项目目录后，current.8 可能已更新工作目录，但部分历史回合的权限记录仍指向原位置。current.9 会同步更新这些记录，保留受限制的子路径、读写类型和通配符。对话正文中的旧路径保持原样。
 
-升级后关闭旧迁移工具，打开新版并重新读取/刷新对话列表，再勾选导出。正式导出前，退出使用目标历史库的 Desktop / Codex CLI 会话。
+已使用 current.8 导入的用户，可用原备份和相同的目录映射重新预览。确认没有内容冲突后再导入。升级测试中，旧路径已修正，对话和项目均未重复创建。
 
-两个平台共用同一源码和版本：
+本版还合并了首次导入与重复导入的处理逻辑，减少了扫描记录时的重复解析和数据库查询。
 
-- `Codex-Migrate-Current-1.1.0-current.8-Windows-x64.zip`：GUI 与 CLI，需 VC++ v14 x64 运行库。
-- `Codex-Migrate-Current-1.1.0-current.8-Ubuntu-24.04-x64.tar.gz`：GUI 与 CLI，解压后运行 `./codex-migrate-gui`。
-- 两个压缩包均附 SHA-256 文件，内含许可证、第三方许可和程序校验值。
+### 下载
 
-合成回归覆盖多个内联分叉的扫描、选择性导出、再次导出、源文件保持不变、真正重复 ID 的拒绝，以及真实 Codex 导入/恢复父子消息。本机 Ubuntu 常规 Rust 测试增至 59 项；Windows、Ubuntu CI 和统一产物校验须通过后才能进入发布流程。
+- Windows x64 的 `Codex-Migrate-Current-1.1.0-current.9-Windows-x64.zip` 包含 GUI 和 CLI，需要 VC++ v14 x64 运行库。
+- Ubuntu 24.04 x64 的 `Codex-Migrate-Current-1.1.0-current.9-Ubuntu-24.04-x64.tar.gz` 包含 GUI 和 CLI，解压后运行 `./codex-migrate-gui`。
+- 两个压缩包均附带 SHA-256 校验文件，内含 MIT 许可证、上游署名和第三方许可。
 
-保留 current.7 的 Windows ↔ Ubuntu 迁移、Desktop/CLI 导入目标、路径/服务商适配、分页历史和事务回滚。本次仍为 Pre-release；Windows 编译与测试不等于 Desktop 实机验收，项目源码、附件实体和云端聊天历史仍不由该工具迁移。
+### 验证范围
+
+Windows 本机使用 Desktop `26.1209.2770.0` 与 `codex-cli 0.177.1`。61 项常规 Rust 测试、23 项 Desktop 迁移场景、9 项 CLI 场景及 GUI 原生流程通过，另验证了分叉、附属对话和从 current.8 重试导入。测试使用隔离合成数据，未在真实账号中操作对话。详见 [完整验证记录](https://github.com/QShuiOwO/codex-migrate-current/blob/v1.1.0-current.9/docs/current-validation.md)。
+
+本次为预发布版。工具处理本地 Codex 代码对话，项目文件和附件实体需另行复制。普通 ChatGPT 云端聊天记录不在迁移范围内。

@@ -158,12 +158,14 @@ fn scan_rollout(
     let mut first_user_message = None;
     let mut extra = BTreeMap::new();
     let mut seen_session_meta = false;
+    let mut workspace_paths = std::collections::BTreeSet::new();
 
     for (index, line) in reader.lines().enumerate() {
         let line =
             line.with_context(|| format!("read line {} in {}", index + 1, path.display()))?;
-        let value: Value = serde_json::from_str(&line)
+        let mut value: Value = serde_json::from_str(&line)
             .with_context(|| format!("invalid JSON line {} in {}", index + 1, path.display()))?;
+        crate::rollout::collect_record_paths(&mut value, true, &mut workspace_paths)?;
         match value.get("type").and_then(Value::as_str) {
             Some("session_meta") if !seen_session_meta => {
                 // The first header identifies this rollout. Forks can contain
@@ -260,7 +262,6 @@ fn scan_rollout(
         }
     }
     let sha256 = hex::encode(Sha256::digest(&content));
-    let mut workspace_paths = crate::rollout::workspace_paths(&content)?;
     if let Some(roots) = extra
         .get("source_project")
         .and_then(|p| p["roots"].as_array())
@@ -451,38 +452,57 @@ fn load_db_metadata(path: &Path) -> Result<HashMap<String, DbMetadata>> {
             }
         }
     }
+    attach_projects(&connection, &mut result)?;
+    Ok(result)
+}
+
+// Read ordered roots once, then match threads by ID instead of rescanning every
+// thread for each project. Older stores have neither of these tables.
+fn attach_projects(
+    connection: &Connection,
+    threads: &mut HashMap<String, DbMetadata>,
+) -> Result<()> {
     let projects_exist: bool = connection.query_row(
         "SELECT count(*)=2 FROM sqlite_master WHERE type='table' AND name IN ('projects','project_roots')",
         [], |row| row.get(0))?;
-    if projects_exist {
-        let mut stmt = connection.prepare("SELECT id,name,metadata FROM projects")?;
-        let projects = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, name, metadata_json) in projects {
-            let mut roots_stmt = connection
-                .prepare("SELECT path FROM project_roots WHERE project_id=?1 ORDER BY position")?;
-            let roots = roots_stmt
-                .query_map([&id], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let project = serde_json::json!({"id": id, "name": name,
-                "metadata": serde_json::from_str::<Value>(&metadata_json).unwrap_or_default(), "roots": roots});
-            for metadata in result.values_mut() {
-                if metadata.extra.get("project_id").and_then(Value::as_str) == Some(id.as_str()) {
-                    metadata
-                        .extra
-                        .insert("source_project".to_owned(), project.clone());
-                }
-            }
+    if !projects_exist {
+        return Ok(());
+    }
+    let mut roots = HashMap::<String, Vec<String>>::new();
+    let mut stmt = connection
+        .prepare("SELECT project_id, path FROM project_roots ORDER BY project_id, position")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        roots.entry(row.get(0)?).or_default().push(row.get(1)?);
+    }
+    let mut projects = HashMap::new();
+    let mut stmt = connection.prepare("SELECT id, name, metadata FROM projects")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let metadata: Option<String> = row.get(2)?;
+        let metadata = metadata
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok());
+        let project = serde_json::json!({
+            "id": id, "name": name, "metadata": metadata, "roots": roots.remove(&id).unwrap_or_default()
+        });
+        projects.insert(id, project);
+    }
+    for thread in threads.values_mut() {
+        if let Some(project) = thread
+            .extra
+            .get("project_id")
+            .and_then(Value::as_str)
+            .and_then(|id| projects.get(id))
+        {
+            thread
+                .extra
+                .insert("source_project".into(), project.clone());
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>> {

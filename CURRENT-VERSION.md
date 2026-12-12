@@ -1,5 +1,15 @@
 # Windows / Ubuntu 统一适配版
 
+## current.9 兼容性更新（2026-12-12）
+
+**本次更新使用了 GPT 6.3 Astra Max 辅助开发。** [下载 Windows 和 Ubuntu 预发布版](https://github.com/QShuiOwO/codex-migrate-current/releases/tag/v1.1.0-current.9)。
+
+本机 Desktop 为 `26.1209.2770.0`，内置 `codex-cli 0.177.1`。已发布的 current.8 可以完成主要迁移操作。新增测试发现，改绑项目后，部分历史回合中的权限路径仍指向旧目录。current.9 将这两份工作区权限记录一起映射，保留子路径、特殊根、通配符及读写类型。原始对话正文保持不变。
+
+如需修复已用 current.8 迁移的同一批记录，可使用原备份和相同的目录映射重新预览，核对冲突提示后再导入。补测中没有重复创建对话和项目。仅处理已声明工作区内的结构化路径，不根据这两份权限记录创建额外文件或受保护目录。验证范围见 [兼容性记录](docs/current-validation.md)。
+
+以下是已发布版本的历史说明。
+
 ## current.8：2026-10-31 更新
 
 当前源码版本为 `1.1.0-current.8`，修复含内联父历史的分叉会话导出时误报 `source contains duplicate thread IDs` 的问题。部分分叉 JSONL 的第一条 `session_meta` 标识子会话，后续还包含复制进来的父会话头；旧扫描器错误地反复覆盖会话 ID 和元数据，导致不同子会话被当成同一父会话并阻止导出。
